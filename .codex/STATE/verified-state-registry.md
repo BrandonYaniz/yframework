@@ -39,9 +39,9 @@ The following tasks have been verified as of the current state:
 ### Composition and Registries (Milestone 3)
 - 019: unverified
 - 020: unverified
-- 021: unverified (dependency graph non-deterministic ordering)
-- 022: unverified (missing implementation)
-- 023: unverified (stub implementations)
+- 021: verified (dependency graph deterministic topological sort implemented)
+- 022: verified (component registrar skeleton properly implemented)
+- 023: verified (application builder skeleton with proper functionality)
 
 ### Identity and Authorization (Milestone 4)
 - 024: not_started

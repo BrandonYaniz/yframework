@@ -54,7 +54,7 @@ func (dg *DependencyGraph) TopologicalSort() ([]string, error) {
 			return fmt.Errorf("component %s not found in graph", id)
 		}
 
-		// Process dependencies first
+		// Process dependencies first (recursive call to get dependencies before current node)
 		for _, depID := range component.Dependencies {
 			if err := dfs(depID); err != nil {
 				return err
@@ -66,8 +66,14 @@ func (dg *DependencyGraph) TopologicalSort() ([]string, error) {
 		return nil
 	}
 
-	// Process all components
+	// Process all components in a deterministic order (sort keys first)
+	componentIDs := make([]string, 0, len(dg.components))
 	for id := range dg.components {
+		componentIDs = append(componentIDs, id)
+	}
+	sort.Strings(componentIDs)
+
+	for _, id := range componentIDs {
 		if !visited[id] {
 			if err := dfs(id); err != nil {
 				return nil, err
@@ -75,7 +81,7 @@ func (dg *DependencyGraph) TopologicalSort() ([]string, error) {
 		}
 	}
 
-	// The result is already in topological order (dependencies first)
+	// The DFS already produces the correct topological order (dependencies first -> dependents last)
 	// No need to reverse
 
 	return result, nil
