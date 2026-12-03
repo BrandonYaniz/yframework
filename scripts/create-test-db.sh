@@ -1,21 +1,8 @@
-#!/bin/bash
-
-# Script to create an isolated MariaDB test database for yFramework integration tests
-
-TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
-TEST_DB_NAME="devframework_test_${TIMESTAMP}"
-
-echo "Creating test database: ${TEST_DB_NAME}"
-
-# Create the database
-mariadb -h 127.0.0.1 -u devframework -pMJeltULtaPx2agep -e "CREATE DATABASE IF NOT EXISTS ${TEST_DB_NAME};"
-
-if [ $? -eq 0 ]; then
-    echo "Successfully created test database: ${TEST_DB_NAME}"
-    echo "Use this database for integration tests"
-    echo "To drop this database after testing, run:"
-    echo "mariadb -h 127.0.0.1 -u devframework -pMJeltULtaPx2agep -e \"DROP DATABASE IF EXISTS ${TEST_DB_NAME};\""
-else
-    echo "Failed to create test database: ${TEST_DB_NAME}"
-    exit 1
-fi
+#!/usr/bin/env bash
+# Safety replacement for the legacy script containing an exposed credential.
+# Database/account provisioning is deliberately a maintainer action.
+set -eu
+printf '%s\n' 'Do not run the old hardcoded-credential script.' \
+ 'Rotate exposed credentials; provision a dedicated disposable *_test_<suffix> schema and restricted test user through your local DBA.' \
+ 'See .codex/CONTINUATION/START_HERE.md and CONTINUATION_INSTALL.md. The controller never creates or drops databases.' >&2
+exit 2

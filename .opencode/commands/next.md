@@ -1,16 +1,6 @@
 ---
-description: Pick up the next .codex task and complete one iteration
+description: Select verified yFramework work through the continuation controller
 ---
-Start exactly one iteration of the yFramework task loop.
+Read `.codex/CONTINUATION/START_HERE.md`. Run `python3 scripts/yf_devloop.py status` and inspect the current next task. The old heading-based completion workflow and independent R-task selector are superseded. Do not execute arbitrary requested tasks out of order. The maintainer starts one verified iteration with `python3 scripts/yf_devloop.py run --max-tasks 1` from a separate terminal. Do not spawn a nested OpenCode process. Report the eligible original task and command; perform actual coding only when the controller assigns that task. Never mark yourself verified.
 
-1. Run `python3 scripts/next-task.py` and read the task it reports.
-2. Read the task file and only the architecture sections it needs.
-3. Implement the task with tests.
-4. Run `./scripts/verify.sh` and fix every failure.
-5. Append the completion entry to `.codex/STATE/completed.md`.
-6. Commit with `task NNN: <title>`.
-
-Do not start a second task in this iteration. Stop and report when the task is
-done, or when an architecture decision is required.
-
-$ARGUMENTS
+Requested argument (informational only): $ARGUMENTS

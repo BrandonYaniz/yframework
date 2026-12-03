@@ -1,9 +1,4 @@
 ---
-description: Run the full repository verification suite
+description: Run fail-closed checks without recording completion
 ---
-Run `./scripts/verify.sh` from the repository root and report the result.
-
-If it fails, show the failing check and the relevant output, then fix the cause
-and rerun. Do not edit architecture documents to make a check pass.
-
-$ARGUMENTS
+Read `.codex/CONTINUATION/EVIDENCE_PROTOCOL.md`. Execute `python3 scripts/yf_devloop.py check` for the current task if evidence exists; otherwise `python3 scripts/yf_devloop.py quick-check`. Inspect and report actual results and blockers. A passing check is not acceptance; the outer controller records verified evidence only after a separate review. Do not edit or fabricate the ledger, waive tests, reveal credentials, or change source during this check.
