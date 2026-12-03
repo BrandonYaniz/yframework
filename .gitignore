@@ -35,3 +35,7 @@ go.work.sum
 # .vscode/
 
 .localc/
+
+# Local continuation state and Python cache
+__pycache__/
+*.pyc

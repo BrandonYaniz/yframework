@@ -1,7 +1,5 @@
-# yFramework Codex Workspace
+# yFramework implementation workspace
 
-This directory is the implementation-control surface for Codex. The authoritative architecture remains in `docs/architecture/`. Tasks are executable only when their task file exists here and all prerequisites are complete.
+This is the execution-control surface for all coding agents. The authoritative architecture remains in `docs/architecture/`. Read `INSTRUCTIONS.md`, `DECISION_AUTHORITY.md`, `ARCHITECTURE_INDEX.md`, `ACCEPTANCE.md`, and `CONTINUATION/START_HERE.md`.
 
-Start with `INSTRUCTIONS.md`, then `DECISION_AUTHORITY.md`, `ARCHITECTURE_INDEX.md`, `CURRENT_MILESTONE.md`, and the target task file.
-
-`TASKS/` contains tasks 001 through 881. `MILESTONES/` contains compact milestone contracts. `STATE/` records execution state without rewriting architecture.
+`TASKS/` contains 001 through 881. `MILESTONES/` contains compact contracts. `RECOVERY/` preserves earlier defect and corrective specifications. `CONTINUATION/` supplies the verified execution overlay. `STATE/verified-tasks-v2.json` is the controller-owned acceptance ledger; older completion reports are historical evidence, not eligibility inputs. Use `python3 scripts/yf_devloop.py status` and the external run loop described in `CONTINUATION_INSTALL.md`. Do not alter architecture or fabricate progress records.
