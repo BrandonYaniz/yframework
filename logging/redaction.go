@@ -27,9 +27,9 @@ var sensitiveKeyTokens = []string{
 }
 
 var (
-	dsnPasswordPattern  = regexp.MustCompile(`([a-zA-Z0-9._-]+):([^@\s]+)@(tcp|unix)\(`)
-	bearerValuePattern  = regexp.MustCompile(`(?i)\b(bearer\s+)([a-zA-Z0-9._~+/=-]{8,})`)
-	kvSecretPattern     = regexp.MustCompile(`(?i)\b(password|passwd|secret|token|api_key|apikey)\s*([:=])\s*([^\s,;'"` + "`" + `]+)`)
+	dsnPasswordPattern = regexp.MustCompile(`([a-zA-Z0-9._-]+):([^@\s]+)@(tcp|unix)\(`)
+	bearerValuePattern = regexp.MustCompile(`(?i)\b(bearer\s+)([a-zA-Z0-9._~+/=-]{8,})`)
+	kvSecretPattern    = regexp.MustCompile(`(?i)\b(password|passwd|secret|token|api_key|apikey)\s*([:=])\s*([^\s,;'"` + "`" + `]+)`)
 )
 
 // IsSensitiveKey reports whether key matches a protected field name.
