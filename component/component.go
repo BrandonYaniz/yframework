@@ -11,12 +11,16 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/BrandonYaniz/yframework/action"
+	"github.com/BrandonYaniz/yframework/authorization"
+	"github.com/BrandonYaniz/yframework/config/settings"
 	yerrors "github.com/BrandonYaniz/yframework/errors"
 	"github.com/BrandonYaniz/yframework/events"
 	"github.com/BrandonYaniz/yframework/hooks"
 	"github.com/BrandonYaniz/yframework/migrations"
 	"github.com/BrandonYaniz/yframework/transaction"
 	"github.com/BrandonYaniz/yframework/validation"
+	"github.com/BrandonYaniz/yframework/widget"
 )
 
 // ID is a permanent, stable component identifier (e.g. "articles", "comments").
@@ -61,12 +65,11 @@ func (d Descriptor) Validate() error {
 }
 
 // MigrationRegistrar is the component-scoped migration registration contract.
-// Implementations automatically stamp OwnerType=OwnerComponent and OwnerName=<component.ID>.
 type MigrationRegistrar interface {
 	Register(name, description, source string, opts ...MigrationOption) error
 }
 
-// MigrationOption customizes a component migration registration (e.g. Statements, Up, Verify).
+// MigrationOption customizes a component migration registration.
 type MigrationOption func(*migrations.Definition)
 
 // WithStatements attaches multi-statement SQL to a component migration.
@@ -90,6 +93,16 @@ func WithVerify(fn func(ctx context.Context, exec transaction.Executor) error) M
 	}
 }
 
+// PermissionRegistrar registers component-owned permissions.
+type PermissionRegistrar interface {
+	Register(name authorization.Permission, description string, allowForApplications bool) error
+}
+
+// WidgetRegistrar registers display-only component-owned widget definitions.
+type WidgetRegistrar interface {
+	Register(def widget.Definition) error
+}
+
 // EventRegistrar is the component-scoped synchronous event subscription contract.
 type EventRegistrar interface {
 	Subscribe(eventName string, handler events.Handler) error
@@ -107,6 +120,10 @@ type HookRegistrar interface {
 type Registrar interface {
 	ComponentID() ID
 	Migrations() MigrationRegistrar
+	Permissions() PermissionRegistrar
+	Actions() *action.Registry
+	Widgets() WidgetRegistrar
+	Settings() *settings.SettingRegistry
 	Events() EventRegistrar
 	Hooks() HookRegistrar
 }
