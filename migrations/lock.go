@@ -1,84 +1,149 @@
-// Package migrations provides migration utilities and history tracking.
 package migrations
 
 import (
 	"context"
 	"database/sql"
+	"fmt"
+	"math"
+	"strings"
+	"sync"
 	"time"
 
-	"github.com/BrandonYaniz/yframework/errors"
+	yerrors "github.com/BrandonYaniz/yframework/errors"
 )
 
-// AdvisoryLock represents an advisory lock for migration operations.
-type AdvisoryLock struct {
-	db     *sql.DB
-	lockID int64
+// DefaultLockName is the MariaDB advisory lock name used to serialize migrations per database.
+const DefaultLockName = "yframework:migrations"
+
+// LockGuard represents a MariaDB session-scoped advisory lock pinned to one
+// dedicated *sql.Conn for the entire duration of the migration critical section.
+type LockGuard struct {
+	mu       sync.Mutex
+	conn     *sql.Conn
+	lockName string
+	connID   uint64
+	released bool
 }
 
-// NewAdvisoryLock creates a new advisory lock with the given database connection and lock ID.
-func NewAdvisoryLock(db *sql.DB, lockID int64) *AdvisoryLock {
-	return &AdvisoryLock{db: db, lockID: lockID}
+// AcquireLock obtains a dedicated *sql.Conn from db and acquires a MariaDB
+// advisory lock with a bounded timeout. The returned LockGuard retains ownership
+// of that connection until Release(ctx) is called.
+func AcquireLock(ctx context.Context, db *sql.DB, lockName string, timeout time.Duration) (*LockGuard, error) {
+	if db == nil {
+		return nil, yerrors.New(yerrors.CodeDatabase, "database connection is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if strings.TrimSpace(lockName) == "" {
+		lockName = DefaultLockName
+	}
+	if timeout < 0 {
+		timeout = 0
+	}
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return nil, yerrors.Wrap(err, yerrors.CodeDatabase, "failed to acquire dedicated MariaDB connection for migration lock")
+	}
+
+	// Capture server-assigned connection ID for ownership verification.
+	var connID uint64
+	if err := conn.QueryRowContext(ctx, `SELECT CONNECTION_ID()`).Scan(&connID); err != nil {
+		_ = conn.Close()
+		return nil, yerrors.Wrap(err, yerrors.CodeDatabase, "failed to read MariaDB connection ID for migration lock")
+	}
+
+	timeoutSecs := int(math.Ceil(timeout.Seconds()))
+	if timeout == 0 {
+		timeoutSecs = 0
+	}
+
+	var result sql.NullInt64
+	if err := conn.QueryRowContext(ctx, `SELECT GET_LOCK(?, ?)`, lockName, timeoutSecs).Scan(&result); err != nil {
+		_ = conn.Close()
+		return nil, yerrors.Wrap(err, yerrors.CodeDatabase, "failed to execute MariaDB GET_LOCK")
+	}
+	if !result.Valid {
+		_ = conn.Close()
+		return nil, yerrors.New(yerrors.CodeDatabase, "MariaDB GET_LOCK returned NULL due to server error or interruption")
+	}
+	if result.Int64 != 1 {
+		_ = conn.Close()
+		return nil, yerrors.New(yerrors.CodeLockContention, fmt.Sprintf("migration advisory lock %q is held by another session", lockName), yerrors.WithRetryable(true))
+	}
+
+	return &LockGuard{
+		conn:     conn,
+		lockName: lockName,
+		connID:   connID,
+	}, nil
 }
 
-// Acquire attempts to acquire the advisory lock.
-// Returns true if the lock was acquired, false if it was already held by another process.
-func (l *AdvisoryLock) Acquire(ctx context.Context, timeout time.Duration) (bool, error) {
-	// Create a dedicated connection for the lock operations
-	conn, err := l.db.Conn(ctx)
-	if err != nil {
-		return false, errors.NewWithCause("failed to create dedicated connection for advisory lock", "MIGRATION_LOCK_CONN_CREATE_FAILED", err)
-	}
-	defer conn.Close()
-
-	// Use MySQL's GET_LOCK function with dedicated connection
-	query := `SELECT GET_LOCK(?, ?)`
-
-	var result int64
-	err = conn.QueryRowContext(ctx, query, l.lockID, int(timeout.Seconds())).Scan(&result)
-	if err != nil {
-		return false, errors.NewWithCause("failed to acquire advisory lock", "MIGRATION_LOCK_ACQUIRE_FAILED", err)
-	}
-
-	return result == 1, nil
+// Conn returns the dedicated *sql.Conn holding this advisory lock.
+func (g *LockGuard) Conn() *sql.Conn {
+	return g.conn
 }
 
-// Release releases the advisory lock.
-func (l *AdvisoryLock) Release(ctx context.Context) error {
-	// Create a dedicated connection for the lock operations
-	conn, err := l.db.Conn(ctx)
-	if err != nil {
-		return errors.NewWithCause("failed to create dedicated connection for advisory lock release", "MIGRATION_LOCK_CONN_CREATE_FAILED", err)
+// ConnectionID returns the MariaDB CONNECTION_ID() of the owning session.
+func (g *LockGuard) ConnectionID() uint64 {
+	return g.connID
+}
+
+// VerifyHeld confirms on the owning connection that this session still holds the lock.
+func (g *LockGuard) VerifyHeld(ctx context.Context) error {
+	g.mu.Lock()
+	if g.released || g.conn == nil {
+		g.mu.Unlock()
+		return yerrors.New(yerrors.CodeLockContention, "migration advisory lock is already released")
 	}
-	defer conn.Close()
+	conn := g.conn
+	lockName := g.lockName
+	expectedID := g.connID
+	g.mu.Unlock()
 
-	// Use MySQL's RELEASE_LOCK function with dedicated connection
-	query := `SELECT RELEASE_LOCK(?)`
-
-	_, err = conn.ExecContext(ctx, query, l.lockID)
-	if err != nil {
-		return errors.NewWithCause("failed to release advisory lock", "MIGRATION_LOCK_RELEASE_FAILED", err)
+	var holder sql.NullInt64
+	if err := conn.QueryRowContext(ctx, `SELECT IS_USED_LOCK(?)`, lockName).Scan(&holder); err != nil {
+		return yerrors.Wrap(err, yerrors.CodeLockContention, "migration lock ownership verification failed")
 	}
-
+	if !holder.Valid || uint64(holder.Int64) != expectedID {
+		return yerrors.New(yerrors.CodeLockContention, "migration advisory lock ownership was lost")
+	}
 	return nil
 }
 
-// IsLocked checks if the advisory lock is currently held by any process.
-func (l *AdvisoryLock) IsLocked(ctx context.Context) (bool, error) {
-	// Create a dedicated connection for the lock operations
-	conn, err := l.db.Conn(ctx)
-	if err != nil {
-		return false, errors.NewWithCause("failed to create dedicated connection for advisory lock status check", "MIGRATION_LOCK_CONN_CREATE_FAILED", err)
+// Release releases the advisory lock on the exact owning connection and closes that connection.
+func (g *LockGuard) Release(ctx context.Context) error {
+	g.mu.Lock()
+	if g.released {
+		g.mu.Unlock()
+		return nil
 	}
-	defer conn.Close()
+	g.released = true
+	conn := g.conn
+	lockName := g.lockName
+	g.conn = nil
+	g.mu.Unlock()
 
-	// Use MySQL's IS_USED_LOCK function to check if lock is held with dedicated connection
-	query := `SELECT IS_USED_LOCK(?)`
-
-	var result int64
-	err = conn.QueryRowContext(ctx, query, l.lockID).Scan(&result)
-	if err != nil {
-		return false, errors.NewWithCause("failed to check advisory lock status", "MIGRATION_LOCK_STATUS_CHECK_FAILED", err)
+	if conn == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 
-	return result != 0, nil
+	var result sql.NullInt64
+	relErr := conn.QueryRowContext(ctx, `SELECT RELEASE_LOCK(?)`, lockName).Scan(&result)
+	closeErr := conn.Close()
+
+	if relErr != nil {
+		return yerrors.Wrap(relErr, yerrors.CodeDatabase, "failed to release MariaDB migration advisory lock")
+	}
+	if !result.Valid || result.Int64 != 1 {
+		return yerrors.New(yerrors.CodeLockContention, "MariaDB migration advisory lock was not held by this session at release time")
+	}
+	if closeErr != nil {
+		return yerrors.Wrap(closeErr, yerrors.CodeDatabase, "failed to close dedicated migration lock connection")
+	}
+	return nil
 }

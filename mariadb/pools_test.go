@@ -1,18 +1,27 @@
-// Package mariadb provides MariaDB connection and configuration utilities.
-package mariadb
+package mariadb_test
 
 import (
+	"context"
 	"testing"
+
+	"github.com/BrandonYaniz/yframework/config"
+	yerrors "github.com/BrandonYaniz/yframework/errors"
+	"github.com/BrandonYaniz/yframework/mariadb"
 )
 
-func TestPools(t *testing.T) {
-	t.Skip("Skipping pool tests - requires database connection")
-}
+func TestOpenPoolsRejectsInvalidBoundsAndUnreachableServer(t *testing.T) {
+	cfg := config.Defaults().Database
+	cfg.Socket = "/tmp/nonexistent-yf-pool.sock"
+	cfg.TLSMode = "disable"
+	cfg.Name = "appdb"
+	cfg.User = "appuser"
 
-func TestForegroundPool(t *testing.T) {
-	t.Skip("Skipping foreground pool test - requires database connection")
-}
+	if _, err := mariadb.OpenPools(context.Background(), cfg); !yerrors.IsCode(err, yerrors.CodeDatabase) {
+		t.Fatalf("expected CodeDatabase on unreachable server, got %v", err)
+	}
 
-func TestBackgroundPool(t *testing.T) {
-	t.Skip("Skipping background pool test - requires database connection")
+	cfg.Foreground.MaxOpenConns = 0
+	if _, err := mariadb.OpenPools(context.Background(), cfg); !yerrors.IsCode(err, yerrors.CodeConfigInvalid) {
+		t.Fatalf("expected CodeConfigInvalid for zero max_open_conns, got %v", err)
+	}
 }

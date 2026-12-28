@@ -1,148 +1,206 @@
-// Package migrations provides migration registration and management.
+// Package migrations implements deterministic, checksum-verified, forward-only
+// MariaDB migrations owned by framework, application, and components.
 package migrations
 
 import (
+	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
-	"sort"
+	"strings"
 	"sync"
-	"time"
 
-	"github.com/BrandonYaniz/yframework/errors"
+	yerrors "github.com/BrandonYaniz/yframework/errors"
+	"github.com/BrandonYaniz/yframework/transaction"
 )
 
-// Migration represents a single migration step.
-type Migration struct {
-	// Owner is the name of the owner (component, service, etc.) that owns this migration
-	Owner string
+// OwnerType classifies who owns a registered migration.
+type OwnerType string
 
-	// Name is the unique name of this migration within the owner
-	Name string
+const (
+	OwnerFramework   OwnerType = "framework"
+	OwnerApplication OwnerType = "application"
+	OwnerComponent   OwnerType = "component"
+)
 
-	// Version is the version number of this migration
-	Version int
+// Identity is the durable immutable key for an applied migration.
+type Identity struct {
+	OwnerType OwnerType `json:"owner_type"`
+	OwnerName string    `json:"owner_name"`
+	Name      string    `json:"migration_name"`
+}
 
-	// Checksum is the SHA256 checksum of the migration content
-	Checksum [32]byte
+// String formats Identity deterministically as "owner_type:owner_name:migration_name".
+func (id Identity) String() string {
+	return fmt.Sprintf("%s:%s:%s", id.OwnerType, id.OwnerName, id.Name)
+}
 
-	// AppliedAt is when this migration was applied (set after successful application)
-	AppliedAt *time.Time
-
-	// Description provides a human-readable description of what this migration does
+// Definition describes an immutable compiled migration.
+//
+// Either Statements/Source SQL or a custom Up callback (or both, where Source
+// provides the canonical checksum artifact) must be provided.
+type Definition struct {
+	OwnerType   OwnerType
+	OwnerName   string
+	Name        string
 	Description string
+	Source      string
+	Statements  []string
+	Up          func(ctx context.Context, exec transaction.Executor) error
+	Verify      func(ctx context.Context, exec transaction.Executor) error
 }
 
-// MigrationRegistry manages registered migrations.
-type MigrationRegistry struct {
-	mu       sync.RWMutex
-	registry map[string]*Migration
-}
-
-// NewMigrationRegistry creates a new migration registry.
-func NewMigrationRegistry() *MigrationRegistry {
-	return &MigrationRegistry{
-		registry: make(map[string]*Migration),
+// Identity returns the durable identity tuple of this definition.
+func (d Definition) Identity() Identity {
+	return Identity{
+		OwnerType: d.OwnerType,
+		OwnerName: d.OwnerName,
+		Name:      d.Name,
 	}
 }
 
-// Register registers a migration with the registry.
-// Returns an error if a migration with the same owner and name is already registered.
-func (mr *MigrationRegistry) Register(migration *Migration) error {
-	mr.mu.Lock()
-	defer mr.mu.Unlock()
-
-	key := fmt.Sprintf("%s:%s", migration.Owner, migration.Name)
-
-	if _, exists := mr.registry[key]; exists {
-		return errors.New("migration already registered", "MIGRATION_ALREADY_REGISTERED")
+// Checksum returns the canonical 64-character lowercase hex SHA-256 digest of the
+// migration source artifact.
+func (d Definition) Checksum() string {
+	h := sha256.New()
+	h.Write([]byte(d.OwnerType))
+	h.Write([]byte{0})
+	h.Write([]byte(d.OwnerName))
+	h.Write([]byte{0})
+	h.Write([]byte(d.Name))
+	h.Write([]byte{0})
+	if d.Source != "" {
+		h.Write([]byte(d.Source))
+	} else {
+		for _, stmt := range d.Statements {
+			h.Write([]byte(strings.TrimSpace(stmt)))
+			h.Write([]byte{0})
+		}
 	}
+	return hex.EncodeToString(h.Sum(nil))
+}
 
-	mr.registry[key] = migration
+// Validate checks static invariants on a migration definition before registration.
+func (d Definition) Validate() error {
+	switch d.OwnerType {
+	case OwnerFramework, OwnerApplication, OwnerComponent:
+	default:
+		return yerrors.New(yerrors.CodeMigration, fmt.Sprintf("invalid migration owner_type %q", d.OwnerType))
+	}
+	if strings.TrimSpace(d.OwnerName) == "" {
+		return yerrors.New(yerrors.CodeMigration, "migration owner_name is required")
+	}
+	if strings.TrimSpace(d.Name) == "" {
+		return yerrors.New(yerrors.CodeMigration, "migration name is required")
+	}
+	if d.Up == nil && strings.TrimSpace(d.Source) == "" && len(d.Statements) == 0 {
+		return yerrors.New(yerrors.CodeMigration, fmt.Sprintf("migration %s has no executable SQL or Up callback", d.Identity()))
+	}
+	if d.Up != nil && strings.TrimSpace(d.Source) == "" && len(d.Statements) == 0 {
+		return yerrors.New(yerrors.CodeMigration, fmt.Sprintf("migration %s with custom Up callback must provide a canonical Source string for checksum verification", d.Identity()))
+	}
 	return nil
 }
 
-// GetMigration retrieves a migration by owner and name.
-func (mr *MigrationRegistry) GetMigration(owner, name string) (*Migration, bool) {
-	mr.mu.RLock()
-	defer mr.mu.RUnlock()
-
-	key := fmt.Sprintf("%s:%s", owner, name)
-	migration, exists := mr.registry[key]
-	return migration, exists
+func (d Definition) clone() Definition {
+	cp := d
+	if len(d.Statements) > 0 {
+		cp.Statements = make([]string, len(d.Statements))
+		copy(cp.Statements, d.Statements)
+	}
+	return cp
 }
 
-// ListMigrations returns all registered migrations sorted by owner and version.
-func (mr *MigrationRegistry) ListMigrations() []*Migration {
-	mr.mu.RLock()
-	defer mr.mu.RUnlock()
-
-	var migrations []*Migration
-	for _, migration := range mr.registry {
-		migrations = append(migrations, migration)
-	}
-
-	// Sort by owner, then by version
-	sort.Slice(migrations, func(i, j int) bool {
-		if migrations[i].Owner != migrations[j].Owner {
-			return migrations[i].Owner < migrations[j].Owner
-		}
-		return migrations[i].Version < migrations[j].Version
-	})
-
-	return migrations
+// Registry stores declarative, DB-free migration definitions in declaration order.
+type Registry struct {
+	mu     sync.RWMutex
+	frozen bool
+	seen   map[Identity]struct{}
+	defs   []Definition
 }
 
-// GetMigrationsForOwner returns all migrations for a specific owner.
-func (mr *MigrationRegistry) GetMigrationsForOwner(owner string) []*Migration {
-	mr.mu.RLock()
-	defer mr.mu.RUnlock()
-
-	var ownerMigrations []*Migration
-	for _, migration := range mr.registry {
-		if migration.Owner == owner {
-			ownerMigrations = append(ownerMigrations, migration)
-		}
+// NewRegistry creates a new empty migration Registry.
+func NewRegistry() *Registry {
+	return &Registry{
+		seen: make(map[Identity]struct{}),
 	}
-
-	// Sort by version
-	sort.Slice(ownerMigrations, func(i, j int) bool {
-		return ownerMigrations[i].Version < ownerMigrations[j].Version
-	})
-
-	return ownerMigrations
 }
 
-// ApplyMigration marks a migration as applied.
-func (mr *MigrationRegistry) ApplyMigration(owner, name string) error {
-	mr.mu.Lock()
-	defer mr.mu.Unlock()
-
-	key := fmt.Sprintf("%s:%s", owner, name)
-	migration, exists := mr.registry[key]
-	if !exists {
-		return errors.New("migration not found", "MIGRATION_NOT_FOUND")
+// Register adds an immutable migration definition, rejecting duplicates or late registration after Freeze.
+func (r *Registry) Register(def Definition) error {
+	if err := def.Validate(); err != nil {
+		return err
 	}
-
-	now := time.Now()
-	migration.AppliedAt = &now
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.frozen {
+		return yerrors.New(yerrors.CodeFrozen, "cannot register migration after registry is frozen")
+	}
+	id := def.Identity()
+	if _, exists := r.seen[id]; exists {
+		return yerrors.New(yerrors.CodeConflict, fmt.Sprintf("duplicate migration %s", id))
+	}
+	r.seen[id] = struct{}{}
+	r.defs = append(r.defs, def.clone())
 	return nil
 }
 
-// IsMigrationApplied checks if a migration has been applied.
-func (mr *MigrationRegistry) IsMigrationApplied(owner, name string) bool {
-	mr.mu.RLock()
-	defer mr.mu.RUnlock()
-
-	key := fmt.Sprintf("%s:%s", owner, name)
-	migration, exists := mr.registry[key]
-	if !exists {
-		return false
-	}
-
-	return migration.AppliedAt != nil
+// Freeze prevents any further registrations.
+func (r *Registry) Freeze() {
+	r.mu.Lock()
+	r.frozen = true
+	r.mu.Unlock()
 }
 
-// CalculateChecksum calculates the SHA256 checksum of migration content.
-func CalculateChecksum(content string) [32]byte {
-	return sha256.Sum256([]byte(content))
+// IsFrozen reports whether the registry has been frozen.
+func (r *Registry) IsFrozen() bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.frozen
+}
+
+// Ordered returns immutable copies of all registered migrations in canonical execution order:
+//  1. framework migrations (in declared order)
+//  2. application migrations (in declared order)
+//  3. component migrations grouped by componentOrder (in declared order within each component)
+//
+// If any registered component owner is absent from componentOrder, an error is returned.
+func (r *Registry) Ordered(componentOrder []string) ([]Definition, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	var frameworkDefs []Definition
+	var appDefs []Definition
+	compByOwner := make(map[string][]Definition)
+
+	for _, d := range r.defs {
+		switch d.OwnerType {
+		case OwnerFramework:
+			frameworkDefs = append(frameworkDefs, d.clone())
+		case OwnerApplication:
+			appDefs = append(appDefs, d.clone())
+		case OwnerComponent:
+			compByOwner[d.OwnerName] = append(compByOwner[d.OwnerName], d.clone())
+		}
+	}
+
+	out := make([]Definition, 0, len(r.defs))
+	out = append(out, frameworkDefs...)
+	out = append(out, appDefs...)
+
+	used := make(map[string]bool, len(componentOrder))
+	for _, comp := range componentOrder {
+		if defs, ok := compByOwner[comp]; ok {
+			out = append(out, defs...)
+			used[comp] = true
+		}
+	}
+
+	for owner := range compByOwner {
+		if !used[owner] {
+			return nil, yerrors.New(yerrors.CodeComposition, fmt.Sprintf("component %q has registered migrations but is missing from resolved component dependency order", owner))
+		}
+	}
+
+	return out, nil
 }

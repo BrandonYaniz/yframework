@@ -1,58 +1,183 @@
-// Package migrations provides migration utilities and history tracking.
 package migrations
 
 import (
 	"context"
 	"database/sql"
+	"fmt"
+	"time"
+
+	yerrors "github.com/BrandonYaniz/yframework/errors"
+	"github.com/BrandonYaniz/yframework/mariadb"
 )
 
-// CLIService provides command-line interface services for migrations.
+// StatusState describes the observed state of a registered migration.
+type StatusState string
+
+const (
+	StatusPending  StatusState = "pending"
+	StatusApplied  StatusState = "applied"
+	StatusDrift    StatusState = "checksum_drift"
+	StatusOrphaned StatusState = "orphaned_in_db"
+)
+
+// StatusEntry describes a single migration's validation/application state.
+type StatusEntry struct {
+	Identity           Identity
+	State              StatusState
+	RegisteredChecksum string
+	AppliedChecksum    string
+	AppliedAt          *time.Time
+}
+
+// ValidationReport is returned by non-mutating CLIService.Validate.
+type ValidationReport struct {
+	ServerInfo    mariadb.ServerInfo
+	HistoryExists bool
+	Entries       []StatusEntry
+	PendingCount  int
+	DriftCount    int
+}
+
+// CLIService provides reusable, application-consumable migration lifecycle
+// primitives for `install`, `migrate`, `status`, and strictly non-mutating `validate`.
 type CLIService struct {
-	db           *sql.DB
-	historyStore *HistoryStore
-	lock         *AdvisoryLock
-	runner       *Runner
+	db             *sql.DB
+	registry       *Registry
+	componentOrder []string
+	opts           RunnerOptions
+	history        *HistoryStore
 }
 
-// NewCLIService creates a new CLI service for migrations.
-func NewCLIService(db *sql.DB) (*CLIService, error) {
-	historyStore := NewHistoryStore(db)
-	lock := NewAdvisoryLock(db, 12345) // Fixed lock ID for migrations
-	runner := NewRunner(db, historyStore, lock)
-
+// NewCLIService constructs a CLIService bound to a startup MariaDB connection,
+// frozen/registered migration definitions, and resolved component dependency order.
+func NewCLIService(db *sql.DB, registry *Registry, componentOrder []string, opts RunnerOptions) *CLIService {
+	if opts.MinVersion.Major == 0 {
+		opts.MinVersion = mariadb.MinSupportedVersion
+	}
+	cpOrder := make([]string, len(componentOrder))
+	copy(cpOrder, componentOrder)
 	return &CLIService{
-		db:           db,
-		historyStore: historyStore,
-		lock:         lock,
-		runner:       runner,
-	}, nil
+		db:             db,
+		registry:       registry,
+		componentOrder: cpOrder,
+		opts:           opts,
+		history:        NewHistoryStore(),
+	}
 }
 
-// Migrate runs all pending migrations.
-func (c *CLIService) Migrate(ctx context.Context) error {
-	return c.runner.Run(ctx)
+// Migrate applies all pending migrations through the Runner engine.
+func (s *CLIService) Migrate(ctx context.Context) (RunReport, error) {
+	runner := NewRunner(s.db, s.registry, s.opts)
+	return runner.Run(ctx, s.componentOrder)
 }
 
-// Rollback rolls back the last migration.
-func (c *CLIService) Rollback(ctx context.Context) error {
-	return c.runner.Rollback(ctx)
+// Status reports applied, pending, checksum-drifted, and orphaned migrations
+// without mutating the database (does not create framework_migrations if absent).
+func (s *CLIService) Status(ctx context.Context) ([]StatusEntry, error) {
+	report, err := s.inspect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return report.Entries, nil
 }
 
-// Status shows the current migration status.
-func (c *CLIService) Status(ctx context.Context) ([]MigrationHistory, error) {
-	return c.historyStore.GetAppliedMigrations()
+// Validate performs strictly non-mutating verification of MariaDB compatibility,
+// migration ordering, and checksum integrity. It returns an error if compatibility
+// fails or any applied migration has checksum drift.
+func (s *CLIService) Validate(ctx context.Context) (ValidationReport, error) {
+	report, err := s.inspect(ctx)
+	if err != nil {
+		return report, err
+	}
+	if report.DriftCount > 0 {
+		return report, yerrors.New(yerrors.CodeMigration, fmt.Sprintf("migration validation failed: %d applied migration(s) have checksum drift", report.DriftCount))
+	}
+	return report, nil
 }
 
-// Checksum calculates and returns the checksum of a migration file.
-func (c *CLIService) Checksum(migrationName string, version int64) (string, error) {
-	// This would typically compute a checksum of the migration content
-	// For now, we'll return a placeholder
-	return "placeholder_checksum", nil
-}
+func (s *CLIService) inspect(ctx context.Context) (ValidationReport, error) {
+	if s.db == nil {
+		return ValidationReport{}, yerrors.New(yerrors.CodeDatabase, "database connection is nil")
+	}
+	if s.registry == nil {
+		return ValidationReport{}, yerrors.New(yerrors.CodeMigration, "migration registry is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 
-// Validate validates that all migrations are properly formatted and have valid checksums.
-func (c *CLIService) Validate(ctx context.Context) error {
-	// This would validate migration files against their checksums
-	// For now, we'll just return success
-	return nil
+	ordered, err := s.registry.Ordered(s.componentOrder)
+	if err != nil {
+		return ValidationReport{}, err
+	}
+
+	serverInfo, err := mariadb.VerifyCompatibility(ctx, s.db, s.opts.MinVersion)
+	if err != nil {
+		return ValidationReport{}, err
+	}
+
+	exists, err := s.history.TableExists(ctx, s.db)
+	if err != nil {
+		return ValidationReport{}, err
+	}
+
+	appliedByID := make(map[Identity]AppliedRecord)
+	if exists {
+		appliedRows, err := s.history.ListApplied(ctx, s.db)
+		if err != nil {
+			return ValidationReport{}, err
+		}
+		for _, rec := range appliedRows {
+			appliedByID[rec.Identity()] = rec
+		}
+	}
+
+	report := ValidationReport{
+		ServerInfo:    serverInfo,
+		HistoryExists: exists,
+		Entries:       make([]StatusEntry, 0, len(ordered)),
+	}
+
+	seen := make(map[Identity]bool, len(ordered))
+	for _, def := range ordered {
+		id := def.Identity()
+		seen[id] = true
+		regSum := def.Checksum()
+		if rec, ok := appliedByID[id]; ok {
+			at := rec.AppliedAt
+			state := StatusApplied
+			if rec.Checksum != regSum {
+				state = StatusDrift
+				report.DriftCount++
+			}
+			report.Entries = append(report.Entries, StatusEntry{
+				Identity:           id,
+				State:              state,
+				RegisteredChecksum: regSum,
+				AppliedChecksum:    rec.Checksum,
+				AppliedAt:          &at,
+			})
+		} else {
+			report.PendingCount++
+			report.Entries = append(report.Entries, StatusEntry{
+				Identity:           id,
+				State:              StatusPending,
+				RegisteredChecksum: regSum,
+			})
+		}
+	}
+
+	for id, rec := range appliedByID {
+		if !seen[id] {
+			at := rec.AppliedAt
+			report.Entries = append(report.Entries, StatusEntry{
+				Identity:        id,
+				State:           StatusOrphaned,
+				AppliedChecksum: rec.Checksum,
+				AppliedAt:       &at,
+			})
+		}
+	}
+
+	return report, nil
 }

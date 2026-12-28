@@ -1,239 +1,93 @@
-package migrations
+package migrations_test
 
 import (
+	"context"
 	"testing"
 
-	"github.com/BrandonYaniz/yframework/errors"
+	yerrors "github.com/BrandonYaniz/yframework/errors"
+	"github.com/BrandonYaniz/yframework/migrations"
+	"github.com/BrandonYaniz/yframework/transaction"
 )
 
-func TestMigrationRegistry_Register(t *testing.T) {
-	registry := NewMigrationRegistry()
+func TestRegistryDeterministicOrderFreezeAndDuplicates(t *testing.T) {
+	reg := migrations.NewRegistry()
 
-	migration1 := &Migration{
-		Owner:       "test-owner",
-		Name:        "test-migration-1",
-		Version:     1,
-		Description: "Test migration 1",
-		Checksum:    [32]byte{1, 2, 3},
+	defs := []migrations.Definition{
+		{OwnerType: migrations.OwnerComponent, OwnerName: "comments", Name: "0001_init", Source: "CREATE TABLE comments (id INT)"},
+		{OwnerType: migrations.OwnerApplication, OwnerName: "ycms", Name: "0001_init", Source: "CREATE TABLE app_meta (id INT)"},
+		{OwnerType: migrations.OwnerComponent, OwnerName: "articles", Name: "0001_init", Source: "CREATE TABLE articles (id INT)"},
+		{OwnerType: migrations.OwnerFramework, OwnerName: "yframework", Name: "0001_core", Source: "CREATE TABLE framework_core (id INT)"},
+		{OwnerType: migrations.OwnerComponent, OwnerName: "articles", Name: "0002_slug", Source: "ALTER TABLE articles ADD COLUMN slug VARCHAR(64)"},
 	}
 
-	// Register first migration
-	err := registry.Register(migration1)
+	for _, d := range defs {
+		if err := reg.Register(d); err != nil {
+			t.Fatalf("Register(%s) failed: %v", d.Identity(), err)
+		}
+		if len(d.Checksum()) != 64 {
+			t.Fatalf("expected 64-char hex checksum, got %q", d.Checksum())
+		}
+	}
+
+	// Duplicate identity must be rejected.
+	if err := reg.Register(defs[0]); !yerrors.IsCode(err, yerrors.CodeConflict) {
+		t.Fatalf("expected CodeConflict on duplicate migration, got %v", err)
+	}
+
+	// Same migration name under different owners is allowed (verified above for 0001_init).
+	// Missing component from componentOrder must fail.
+	if _, err := reg.Ordered([]string{"articles"}); !yerrors.IsCode(err, yerrors.CodeComposition) {
+		t.Fatalf("expected CodeComposition when component is missing from order, got %v", err)
+	}
+
+	// Ordered returns framework -> application -> components in topological order.
+	ordered, err := reg.Ordered([]string{"articles", "comments"})
 	if err != nil {
-		t.Fatalf("Expected no error when registering first migration, got: %v", err)
+		t.Fatalf("Ordered failed: %v", err)
+	}
+	want := []string{
+		"framework:yframework:0001_core",
+		"application:ycms:0001_init",
+		"component:articles:0001_init",
+		"component:articles:0002_slug",
+		"component:comments:0001_init",
+	}
+	if len(ordered) != len(want) {
+		t.Fatalf("got %d ordered migrations, want %d", len(ordered), len(want))
+	}
+	for i, w := range want {
+		if got := ordered[i].Identity().String(); got != w {
+			t.Errorf("ordered[%d] = %q, want %q", i, got, w)
+		}
 	}
 
-	// Try to register duplicate - should fail
-	err = registry.Register(migration1)
-	if err == nil {
-		t.Error("Expected error when registering duplicate migration")
+	// Freeze prevents late mutation.
+	reg.Freeze()
+	if !reg.IsFrozen() {
+		t.Fatalf("expected registry frozen")
 	}
-
-	// Check that error is of the right type
-	if !errors.IsValidationError(err) {
-		t.Logf("Error type: %T", err)
-	}
-}
-
-func TestMigrationRegistry_GetMigration(t *testing.T) {
-	registry := NewMigrationRegistry()
-
-	migration1 := &Migration{
-		Owner:       "test-owner",
-		Name:        "test-migration-1",
-		Version:     1,
-		Description: "Test migration 1",
-		Checksum:    [32]byte{1, 2, 3},
-	}
-
-	registry.Register(migration1)
-
-	// Get existing migration
-	migration, exists := registry.GetMigration("test-owner", "test-migration-1")
-	if !exists {
-		t.Error("Expected migration to exist")
-	}
-
-	if migration == nil {
-		t.Error("Expected migration to not be nil")
-	}
-
-	// Get non-existing migration
-	migration, exists = registry.GetMigration("test-owner", "non-existent")
-	if exists {
-		t.Error("Expected migration to not exist")
-	}
-
-	if migration != nil {
-		t.Error("Expected migration to be nil")
+	err = reg.Register(migrations.Definition{
+		OwnerType: migrations.OwnerFramework,
+		OwnerName: "yframework",
+		Name:      "0002_late",
+		Source:    "SELECT 1",
+	})
+	if !yerrors.IsCode(err, yerrors.CodeFrozen) {
+		t.Fatalf("expected CodeFrozen after Freeze, got %v", err)
 	}
 }
 
-func TestMigrationRegistry_ListMigrations(t *testing.T) {
-	registry := NewMigrationRegistry()
-
-	migration1 := &Migration{
-		Owner:       "owner-a",
-		Name:        "migration-1",
-		Version:     1,
-		Description: "Test migration 1",
-		Checksum:    [32]byte{1, 2, 3},
-	}
-
-	migration2 := &Migration{
-		Owner:       "owner-b",
-		Name:        "migration-1",
-		Version:     1,
-		Description: "Test migration 2",
-		Checksum:    [32]byte{4, 5, 6},
-	}
-
-	registry.Register(migration1)
-	registry.Register(migration2)
-
-	migrations := registry.ListMigrations()
-	if len(migrations) != 2 {
-		t.Errorf("Expected 2 migrations, got %d", len(migrations))
-	}
-
-	// Check that migrations are sorted by owner and version
-	if migrations[0].Owner != "owner-a" {
-		t.Error("Expected first migration to be from owner-a")
-	}
-
-	if migrations[1].Owner != "owner-b" {
-		t.Error("Expected second migration to be from owner-b")
-	}
-}
-
-func TestMigrationRegistry_GetMigrationsForOwner(t *testing.T) {
-	registry := NewMigrationRegistry()
-
-	migration1 := &Migration{
-		Owner:       "test-owner",
-		Name:        "migration-1",
-		Version:     1,
-		Description: "Test migration 1",
-		Checksum:    [32]byte{1, 2, 3},
-	}
-
-	migration2 := &Migration{
-		Owner:       "test-owner",
-		Name:        "migration-2",
-		Version:     2,
-		Description: "Test migration 2",
-		Checksum:    [32]byte{4, 5, 6},
-	}
-
-	migration3 := &Migration{
-		Owner:       "other-owner",
-		Name:        "migration-1",
-		Version:     1,
-		Description: "Other owner migration",
-		Checksum:    [32]byte{7, 8, 9},
-	}
-
-	registry.Register(migration1)
-	registry.Register(migration2)
-	registry.Register(migration3)
-
-	ownerMigrations := registry.GetMigrationsForOwner("test-owner")
-	if len(ownerMigrations) != 2 {
-		t.Errorf("Expected 2 migrations for test-owner, got %d", len(ownerMigrations))
-	}
-
-	// Should be sorted by version
-	if ownerMigrations[0].Version != 1 {
-		t.Error("Expected first migration to have version 1")
-	}
-
-	if ownerMigrations[1].Version != 2 {
-		t.Error("Expected second migration to have version 2")
-	}
-}
-
-func TestMigrationRegistry_ApplyMigration(t *testing.T) {
-	registry := NewMigrationRegistry()
-
-	migration1 := &Migration{
-		Owner:       "test-owner",
-		Name:        "test-migration-1",
-		Version:     1,
-		Description: "Test migration 1",
-		Checksum:    [32]byte{1, 2, 3},
-	}
-
-	registry.Register(migration1)
-
-	// Apply the migration
-	err := registry.ApplyMigration("test-owner", "test-migration-1")
-	if err != nil {
-		t.Fatalf("Expected no error when applying migration, got: %v", err)
-	}
-
-	// Check that it was applied
-	applied := registry.IsMigrationApplied("test-owner", "test-migration-1")
-	if !applied {
-		t.Error("Expected migration to be marked as applied")
-	}
-
-	// Try to apply non-existent migration
-	err = registry.ApplyMigration("test-owner", "non-existent")
-	if err == nil {
-		t.Error("Expected error when applying non-existent migration")
-	}
-}
-
-func TestMigrationRegistry_IsMigrationApplied(t *testing.T) {
-	registry := NewMigrationRegistry()
-
-	migration1 := &Migration{
-		Owner:       "test-owner",
-		Name:        "test-migration-1",
-		Version:     1,
-		Description: "Test migration 1",
-		Checksum:    [32]byte{1, 2, 3},
-	}
-
-	registry.Register(migration1)
-
-	// Should not be applied initially
-	applied := registry.IsMigrationApplied("test-owner", "test-migration-1")
-	if applied {
-		t.Error("Expected migration to not be applied initially")
-	}
-
-	// Apply it
-	registry.ApplyMigration("test-owner", "test-migration-1")
-
-	// Should be applied now
-	applied = registry.IsMigrationApplied("test-owner", "test-migration-1")
-	if !applied {
-		t.Error("Expected migration to be applied after calling ApplyMigration")
-	}
-
-	// Non-existent migration should not be applied
-	applied = registry.IsMigrationApplied("test-owner", "non-existent")
-	if applied {
-		t.Error("Expected non-existent migration to not be applied")
-	}
-}
-
-func TestCalculateChecksum(t *testing.T) {
-	content1 := "Hello, world!"
-	content2 := "Hello, world!"
-
-	checksum1 := CalculateChecksum(content1)
-	checksum2 := CalculateChecksum(content2)
-
-	if checksum1 != checksum2 {
-		t.Error("Expected identical checksums for identical content")
-	}
-
-	content3 := "Different content"
-	checksum3 := CalculateChecksum(content3)
-
-	if checksum1 == checksum3 {
-		t.Error("Expected different checksums for different content")
+func TestDefinitionValidationRequiresSourceForCustomUp(t *testing.T) {
+	reg := migrations.NewRegistry()
+	err := reg.Register(migrations.Definition{
+		OwnerType: migrations.OwnerFramework,
+		OwnerName: "yframework",
+		Name:      "0001_up_no_source",
+		Up: func(ctx context.Context, exec transaction.Executor) error {
+			return nil
+		},
+	})
+	if !yerrors.IsCode(err, yerrors.CodeMigration) {
+		t.Fatalf("expected CodeMigration when Up lacks canonical Source, got %v", err)
 	}
 }

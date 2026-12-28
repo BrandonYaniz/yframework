@@ -1,239 +1,144 @@
-package mariadb
+package mariadb_test
 
 import (
-	"os"
+	"context"
+	"strings"
 	"testing"
-	"time"
 
 	"github.com/BrandonYaniz/yframework/config"
-	"github.com/BrandonYaniz/yframework/errors"
+	yerrors "github.com/BrandonYaniz/yframework/errors"
+	"github.com/BrandonYaniz/yframework/internal/testdb"
+	"github.com/BrandonYaniz/yframework/mariadb"
 )
 
-func TestConfig_Validate(t *testing.T) {
-	// Test valid config
-	validConfig := &Config{
-		Host:     "localhost",
-		Port:     3306,
-		User:     "testuser",
-		Password: "testpass",
-		Database: "testdb",
-	}
+func TestDriverConfigValidationAndEscaping(t *testing.T) {
+	cfg := config.Defaults().Database
+	cfg.Host = "127.0.0.1"
+	cfg.Port = 3306
+	cfg.Name = "appdb"
+	cfg.User = "appuser"
+	cfg.Password = config.Secret("p@ss/w:rd?&=special")
 
-	if err := validConfig.Validate(); err != nil {
-		t.Errorf("Expected no error for valid config, got: %v", err)
-	}
-
-	// Test missing host
-	invalidConfig := &Config{
-		Port:     3306,
-		User:     "testuser",
-		Password: "testpass",
-		Database: "testdb",
-	}
-
-	if err := invalidConfig.Validate(); err == nil {
-		t.Error("Expected error for missing host")
-	}
-
-	// Test invalid port
-	invalidPortConfig := &Config{
-		Host:     "localhost",
-		Port:     0,
-		User:     "testuser",
-		Password: "testpass",
-		Database: "testdb",
-	}
-
-	if err := invalidPortConfig.Validate(); err == nil {
-		t.Error("Expected error for invalid port")
-	}
-
-	// Test missing database
-	missingDBConfig := &Config{
-		Host:     "localhost",
-		Port:     3306,
-		User:     "testuser",
-		Password: "testpass",
-	}
-
-	if err := missingDBConfig.Validate(); err == nil {
-		t.Error("Expected error for missing database")
-	}
-
-	// Test missing user
-	missingUserConfig := &Config{
-		Host:     "localhost",
-		Port:     3306,
-		Password: "testpass",
-		Database: "testdb",
-	}
-
-	if err := missingUserConfig.Validate(); err == nil {
-		t.Error("Expected error for missing user")
-	}
-}
-
-func TestConfig_DSN(t *testing.T) {
-	config := &Config{
-		Host:              "localhost",
-		Port:              3306,
-		User:              "testuser",
-		Password:          "testpass",
-		Database:          "testdb",
-		SSLMode:           "require",
-		ConnectionTimeout: 5 * time.Second,
-	}
-
-	dsn := config.DSN()
-	expected := "testuser:testpass@tcp(localhost:3306)/testdb?timeout=5&readTimeout=5&writeTimeout=5&parseTime=true&loc=UTC&tls=require"
-
-	if dsn != expected {
-		t.Errorf("Expected DSN %s, got %s", expected, dsn)
-	}
-}
-
-func TestConfig_DSN_DefaultSSL(t *testing.T) {
-	config := &Config{
-		Host:              "localhost",
-		Port:              3306,
-		User:              "testuser",
-		Password:          "testpass",
-		Database:          "testdb",
-		ConnectionTimeout: 5 * time.Second,
-	}
-
-	dsn := config.DSN()
-	expected := "testuser:testpass@tcp(localhost:3306)/testdb?timeout=5&readTimeout=5&writeTimeout=5&parseTime=true&loc=UTC&tls=prefer"
-
-	if dsn != expected {
-		t.Errorf("Expected DSN %s, got %s", expected, dsn)
-	}
-}
-
-func TestLoadConfig(t *testing.T) {
-	// Set up environment variables to simulate what would be in the config
-	os.Setenv("YFRAMEWORK_DB_HOST", "localhost")
-	os.Setenv("YFRAMEWORK_DB_PORT", "3306")
-	os.Setenv("YFRAMEWORK_DB_USER", "testuser")
-	os.Setenv("YFRAMEWORK_DB_PASSWORD", "testpass")
-	os.Setenv("YFRAMEWORK_DB_NAME", "testdb")
-
-	// Load config
-	cfg, err := LoadConfig(&config.Config{})
+	mc, err := mariadb.DriverConfig(cfg)
 	if err != nil {
-		t.Fatalf("Failed to load config: %v", err)
+		t.Fatalf("DriverConfig failed: %v", err)
+	}
+	if mc.Net != "tcp" || mc.Addr != "127.0.0.1:3306" || mc.Passwd != "p@ss/w:rd?&=special" {
+		t.Fatalf("unexpected mysql.Config: net=%q addr=%q", mc.Net, mc.Addr)
+	}
+	if !mc.ParseTime || mc.MultiStatements {
+		t.Fatalf("expected ParseTime=true and MultiStatements=false")
 	}
 
-	// Check values
-	if cfg.Host != "localhost" {
-		t.Errorf("Expected host 'localhost', got '%s'", cfg.Host)
-	}
-	if cfg.Port != 3306 {
-		t.Errorf("Expected port 3306, got %d", cfg.Port)
-	}
-	if cfg.User != "testuser" {
-		t.Errorf("Expected user 'testuser', got '%s'", cfg.User)
-	}
-	if cfg.Password != "testpass" {
-		t.Errorf("Expected password 'testpass', got '%s'", cfg.Password)
-	}
-	if cfg.Database != "testdb" {
-		t.Errorf("Expected database 'testdb', got '%s'", cfg.Database)
+	// Contradictory host + socket must fail.
+	bad := cfg
+	bad.Socket = "/tmp/mariadb.sock"
+	if _, err := mariadb.DriverConfig(bad); !yerrors.IsCode(err, yerrors.CodeConfigInvalid) {
+		t.Fatalf("expected CodeConfigInvalid for contradictory host+socket, got %v", err)
 	}
 
-	// Clean up
-	os.Unsetenv("YFRAMEWORK_DB_HOST")
-	os.Unsetenv("YFRAMEWORK_DB_PORT")
-	os.Unsetenv("YFRAMEWORK_DB_USER")
-	os.Unsetenv("YFRAMEWORK_DB_PASSWORD")
-	os.Unsetenv("YFRAMEWORK_DB_NAME")
-
-	// Test with missing required fields
-	os.Unsetenv("YFRAMEWORK_DB_HOST") // Remove host to test validation error
-	_, err = LoadConfig(&config.Config{})
-	if err == nil {
-		t.Error("Expected error when loading config without required fields")
+	// Invalid TLS mode on unix socket must fail.
+	sockBad := config.Defaults().Database
+	sockBad.Socket = "/tmp/mariadb.sock"
+	sockBad.Name = "appdb"
+	sockBad.User = "appuser"
+	sockBad.TLSMode = "verify-full"
+	if _, err := mariadb.DriverConfig(sockBad); !yerrors.IsCode(err, yerrors.CodeConfigInvalid) {
+		t.Fatalf("expected CodeConfigInvalid for TLS on unix socket, got %v", err)
 	}
 }
 
-func TestLoadConfig_Defaults(t *testing.T) {
-	// Set up environment variables for minimal config
-	os.Setenv("YFRAMEWORK_DB_HOST", "localhost")
-	os.Setenv("YFRAMEWORK_DB_USER", "testuser")
-	os.Setenv("YFRAMEWORK_DB_PASSWORD", "testpass")
-	os.Setenv("YFRAMEWORK_DB_NAME", "testdb")
-
-	// Load config
-	mariadbCfg, err := LoadConfig(&config.Config{})
+func TestParseMariaDBVersion(t *testing.T) {
+	v, err := mariadb.ParseMariaDBVersion("13.1.2-MariaDB")
 	if err != nil {
-		t.Fatalf("Expected no error when loading config with defaults, got: %v", err)
+		t.Fatalf("ParseMariaDBVersion failed: %v", err)
+	}
+	if v.Major != 13 || v.Minor != 1 || v.Patch != 2 {
+		t.Fatalf("unexpected parsed version: %+v", v)
+	}
+	if !v.AtLeast(mariadb.Version{Major: 11, Minor: 4, Patch: 0}) {
+		t.Fatalf("expected 13.1.2 >= 11.4.0")
+	}
+	if v.AtLeast(mariadb.Version{Major: 14, Minor: 0, Patch: 0}) {
+		t.Fatalf("expected 13.1.2 < 14.0.0")
 	}
 
-	// Test that defaults were applied
-	if mariadbCfg.Port != 3306 {
-		t.Errorf("Expected default port 3306, got %d", mariadbCfg.Port)
+	// Must reject MySQL servers.
+	if _, err := mariadb.ParseMariaDBVersion("8.4.2"); !yerrors.IsCode(err, yerrors.CodeUnsupportedDB) {
+		t.Fatalf("expected CodeUnsupportedDB for non-MariaDB server, got %v", err)
 	}
-
-	if mariadbCfg.ConnectionTimeout != 5*time.Second {
-		t.Errorf("Expected default connection timeout 5s, got %v", mariadbCfg.ConnectionTimeout)
-	}
-
-	if mariadbCfg.MaxIdleConns != 2 {
-		t.Errorf("Expected default max idle conns 2, got %d", mariadbCfg.MaxIdleConns)
-	}
-
-	if mariadbCfg.MaxOpenConns != 10 {
-		t.Errorf("Expected default max open conns 10, got %d", mariadbCfg.MaxOpenConns)
-	}
-
-	if mariadbCfg.ConnMaxLifetime != 5*time.Minute {
-		t.Errorf("Expected default conn max lifetime 5m, got %v", mariadbCfg.ConnMaxLifetime)
-	}
-
-	// Clean up
-	os.Unsetenv("YFRAMEWORK_DB_HOST")
-	os.Unsetenv("YFRAMEWORK_DB_USER")
-	os.Unsetenv("YFRAMEWORK_DB_PASSWORD")
-	os.Unsetenv("YFRAMEWORK_DB_NAME")
 }
 
-func TestConfig_NewDB(t *testing.T) {
-	// This is a basic test - in practice we would need an actual DB connection
-	// but we can at least test that it doesn't panic with invalid config
+func TestOpenStartupRedactsPasswordOnError(t *testing.T) {
+	cfg := config.Defaults().Database
+	cfg.Socket = "/tmp/does-not-exist-yframework-mariadb.sock"
+	cfg.TLSMode = "disable"
+	cfg.Name = "appdb"
+	cfg.User = "appuser"
+	cfg.Password = config.Secret("very-secret-pw-999")
 
-	config := &Config{
-		Host:     "localhost",
-		Port:     3306,
-		User:     "testuser",
-		Password: "testpass",
-		Database: "testdb",
+	_, err := mariadb.OpenStartup(context.Background(), cfg)
+	if !yerrors.IsCode(err, yerrors.CodeDatabase) {
+		t.Fatalf("expected CodeDatabase, got %v", err)
 	}
+	if strings.Contains(err.Error(), "very-secret-pw-999") {
+		t.Fatalf("OpenStartup error leaked password: %s", err.Error())
+	}
+}
 
-	// This should not panic, but may return an error due to connection failure
-	db, err := config.NewDB()
+func TestRealMariaDBCompatibilityAndDistinctPools(t *testing.T) {
+	cfg, db := testdb.RequireDatabase(t)
+	ctx := context.Background()
 
-	// We expect an error because we don't have a real DB running
-	// But we want to make sure it doesn't panic
+	// Supported baseline must succeed.
+	info, err := mariadb.VerifyCompatibility(ctx, db, mariadb.MinSupportedVersion)
 	if err != nil {
-		// This is expected - we're testing that the function doesn't panic
-		t.Logf("Expected error (no real DB): %v", err)
-	} else if db != nil {
-		// If it somehow succeeded, close it
-		db.Close()
+		t.Fatalf("VerifyCompatibility failed: %v", err)
+	}
+	if !info.HasAdvisoryLocks || !info.HasSkipLocked {
+		t.Fatalf("expected full capabilities, got %+v", info)
 	}
 
-	// Test with invalid config
-	invalidConfig := &Config{
-		Host: "localhost",
-		// Missing other required fields
+	// Higher minimum version must fail with CodeUnsupportedDB and leave zero tables created.
+	_, err = mariadb.VerifyCompatibility(ctx, db, mariadb.Version{Major: 99, Minor: 0, Patch: 0})
+	if !yerrors.IsCode(err, yerrors.CodeUnsupportedDB) {
+		t.Fatalf("expected CodeUnsupportedDB for higher minVersion, got %v", err)
+	}
+	var tableCount int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()`).Scan(&tableCount); err != nil {
+		t.Fatalf("count tables: %v", err)
+	}
+	if tableCount != 0 {
+		t.Fatalf("unsupported version check mutated schema (%d tables)", tableCount)
 	}
 
-	_, err = invalidConfig.NewDB()
-	if err == nil {
-		t.Error("Expected error for invalid config")
+	// Open distinct foreground and background pools with independent limits.
+	cfg.Foreground.MaxOpenConns = 12
+	cfg.Foreground.MaxIdleConns = 4
+	cfg.Background.MaxOpenConns = 3
+	cfg.Background.MaxIdleConns = 1
+
+	pools, err := mariadb.OpenPools(ctx, cfg)
+	if err != nil {
+		t.Fatalf("OpenPools failed: %v", err)
+	}
+	defer pools.Close()
+
+	if pools.Foreground == pools.Background {
+		t.Fatalf("foreground and background pools must be distinct *sql.DB instances")
+	}
+	if pools.Foreground.Stats().MaxOpenConnections != 12 {
+		t.Fatalf("fg max open = %d, want 12", pools.Foreground.Stats().MaxOpenConnections)
+	}
+	if pools.Background.Stats().MaxOpenConnections != 3 {
+		t.Fatalf("bg max open = %d, want 3", pools.Background.Stats().MaxOpenConnections)
 	}
 
-	if !errors.IsValidationError(err) {
-		t.Logf("Error type: %T", err)
+	// Invalid background bounds must fail without returning pools.
+	badCfg := cfg
+	badCfg.Background.MaxIdleConns = 10
+	badCfg.Background.MaxOpenConns = 2
+	if _, err := mariadb.OpenPools(ctx, badCfg); !yerrors.IsCode(err, yerrors.CodeConfigInvalid) {
+		t.Fatalf("expected CodeConfigInvalid for invalid pool bounds, got %v", err)
 	}
 }

@@ -1,164 +1,119 @@
-// Package mariadb provides MariaDB connection and configuration utilities.
+// Package mariadb provides MariaDB-only connection construction, release and
+// capability verification, and separate foreground/background connection pools.
 package mariadb
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
-	"os"
+	"net"
 	"strconv"
+	"strings"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
+
 	"github.com/BrandonYaniz/yframework/config"
-	"github.com/BrandonYaniz/yframework/errors"
+	yerrors "github.com/BrandonYaniz/yframework/errors"
 )
 
-// Config represents the MariaDB configuration.
-type Config struct {
-	// Host is the database host
-	Host string `toml:"host"`
+// DriverName is the database/sql driver registered for MariaDB connections.
+const DriverName = "mysql"
 
-	// Port is the database port
-	Port int `toml:"port"`
-
-	// User is the database user
-	User string `toml:"user"`
-
-	// Password is the database password
-	Password string `toml:"password"`
-
-	// Database is the database name
-	Database string `toml:"database"`
-
-	// SSLMode specifies the SSL mode (disable, prefer, require)
-	SSLMode string `toml:"ssl_mode"`
-
-	// ConnectionTimeout is the timeout for establishing connections
-	ConnectionTimeout time.Duration `toml:"connection_timeout"`
-
-	// MaxIdleConns is the maximum number of idle connections in the pool
-	MaxIdleConns int `toml:"max_idle_conns"`
-
-	// MaxOpenConns is the maximum number of open connections in the pool
-	MaxOpenConns int `toml:"max_open_conns"`
-
-	// ConnMaxLifetime is the maximum amount of time a connection may be reused
-	ConnMaxLifetime time.Duration `toml:"conn_max_lifetime"`
-}
-
-// Validate validates the MariaDB configuration.
-func (c *Config) Validate() error {
-	if c.Host == "" {
-		return errors.New("host is required", "MARIADB_HOST_REQUIRED")
+// DriverConfig converts typed yFramework DatabaseConfig into a safe
+// go-sql-driver/mysql.Config with proper escaping, UTC timestamps, timeouts,
+// and TLS configuration.
+func DriverConfig(cfg config.DatabaseConfig) (*mysql.Config, error) {
+	hasHost := strings.TrimSpace(cfg.Host) != ""
+	hasSocket := strings.TrimSpace(cfg.Socket) != ""
+	if hasHost && hasSocket {
+		return nil, yerrors.New(yerrors.CodeConfigInvalid, "cannot configure both database host and unix socket")
+	}
+	if !hasHost && !hasSocket {
+		return nil, yerrors.New(yerrors.CodeConfigInvalid, "database host or unix socket is required")
+	}
+	if strings.TrimSpace(cfg.Name) == "" {
+		return nil, yerrors.New(yerrors.CodeConfigInvalid, "database name is required")
+	}
+	if strings.TrimSpace(cfg.User) == "" {
+		return nil, yerrors.New(yerrors.CodeConfigInvalid, "database user is required")
 	}
 
-	if c.Port <= 0 {
-		return errors.New("port must be positive", "MARIADB_PORT_INVALID")
+	mc := mysql.NewConfig()
+	mc.User = cfg.User
+	mc.Passwd = cfg.Password.Raw()
+	mc.DBName = cfg.Name
+	mc.ParseTime = true
+	mc.Loc = time.UTC
+	mc.Collation = "utf8mb4_unicode_ci"
+	mc.MultiStatements = false
+	mc.RejectReadOnly = true
+	mc.Timeout = cfg.ConnectTimeout.Duration
+	mc.ReadTimeout = cfg.ReadTimeout.Duration
+	mc.WriteTimeout = cfg.WriteTimeout.Duration
+
+	if hasSocket {
+		mc.Net = "unix"
+		mc.Addr = cfg.Socket
+	} else {
+		port := cfg.Port
+		if port <= 0 {
+			port = 3306
+		}
+		mc.Net = "tcp"
+		mc.Addr = net.JoinHostPort(cfg.Host, strconv.Itoa(port))
 	}
 
-	if c.Database == "" {
-		return errors.New("database is required", "MARIADB_DATABASE_REQUIRED")
-	}
-
-	if c.User == "" {
-		return errors.New("user is required", "MARIADB_USER_REQUIRED")
-	}
-
-	return nil
-}
-
-// DSN returns the Data Source Name for the MariaDB connection.
-func (c *Config) DSN() string {
-	sslMode := c.SSLMode
-	if sslMode == "" {
-		sslMode = "prefer"
-	}
-
-	return fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?timeout=%d&readTimeout=%d&writeTimeout=%d&parseTime=true&loc=UTC&tls=%s",
-		c.User,
-		c.Password,
-		c.Host,
-		c.Port,
-		c.Database,
-		int(c.ConnectionTimeout.Seconds()),
-		int(c.ConnectionTimeout.Seconds()),
-		int(c.ConnectionTimeout.Seconds()),
-		sslMode)
-}
-
-// NewDB creates a new database connection using the configuration.
-func (c *Config) NewDB() (*sql.DB, error) {
-	if err := c.Validate(); err != nil {
-		return nil, errors.NewWithCause("invalid MariaDB configuration", "MARIADB_CONFIG_INVALID", err)
-	}
-
-	db, err := sql.Open("mysql", c.DSN())
+	tlsVal, err := mapTLSMode(cfg.TLSMode, hasSocket)
 	if err != nil {
-		return nil, errors.NewWithCause("failed to open database connection", "MARIADB_CONNECTION_FAILED", err)
+		return nil, err
 	}
+	mc.TLSConfig = tlsVal
 
-	// Set connection pool settings
-	db.SetMaxIdleConns(c.MaxIdleConns)
-	db.SetMaxOpenConns(c.MaxOpenConns)
-	db.SetConnMaxLifetime(c.ConnMaxLifetime)
+	return mc, nil
+}
 
+func mapTLSMode(mode string, isSocket bool) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "", "preferred":
+		if isSocket {
+			return "false", nil
+		}
+		return "preferred", nil
+	case "disable":
+		return "false", nil
+	case "require", "verify-ca", "verify-full":
+		if isSocket {
+			return "", yerrors.New(yerrors.CodeConfigInvalid, "TLS mode is not supported on unix domain socket connections")
+		}
+		return "true", nil
+	default:
+		return "", yerrors.New(yerrors.CodeConfigInvalid, fmt.Sprintf("unsupported MariaDB tls_mode %q", mode))
+	}
+}
+
+// OpenStartup opens and pings the dedicated single-connection MariaDB handle used
+// during startup compatibility verification and migration execution.
+func OpenStartup(ctx context.Context, cfg config.DatabaseConfig) (*sql.DB, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	mc, err := DriverConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
+	connector, err := mysql.NewConnector(mc)
+	if err != nil {
+		return nil, yerrors.Wrap(err, yerrors.CodeDatabase, "failed to construct MariaDB connector")
+	}
+	db := sql.OpenDB(connector)
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	db.SetConnMaxLifetime(5 * time.Minute)
+
+	if err := db.PingContext(ctx); err != nil {
+		_ = db.Close()
+		return nil, yerrors.Wrap(err, yerrors.CodeDatabase, "failed to connect to MariaDB startup connection")
+	}
 	return db, nil
-}
-
-// LoadConfig loads MariaDB configuration from the provided config source.
-func LoadConfig(cfg *config.Config) (*Config, error) {
-	var mariadbCfg Config
-
-	// Extract connection details from environment variables
-	mariadbCfg.Host = getEnv("YFRAMEWORK_DB_HOST", "127.0.0.1")
-	mariadbCfg.Port = getIntEnv("YFRAMEWORK_DB_PORT", 3306)
-	mariadbCfg.User = getEnv("YFRAMEWORK_DB_USER", "devframework")
-	mariadbCfg.Password = getEnv("YFRAMEWORK_DB_PASSWORD", "")
-	mariadbCfg.Database = getEnv("YFRAMEWORK_DB_NAME", "devframework")
-
-	// Set defaults if not provided
-	if mariadbCfg.ConnectionTimeout == 0 {
-		mariadbCfg.ConnectionTimeout = 5 * time.Second
-	}
-
-	if mariadbCfg.MaxIdleConns == 0 {
-		mariadbCfg.MaxIdleConns = 2
-	}
-
-	if mariadbCfg.MaxOpenConns == 0 {
-		mariadbCfg.MaxOpenConns = 10
-	}
-
-	if mariadbCfg.ConnMaxLifetime == 0 {
-		mariadbCfg.ConnMaxLifetime = 5 * time.Minute
-	}
-
-	// Validate the loaded config
-	if err := mariadbCfg.Validate(); err != nil {
-		return nil, errors.NewWithCause("failed to validate MariaDB configuration", "MARIADB_CONFIG_VALIDATION_FAILED", err)
-	}
-
-	return &mariadbCfg, nil
-}
-
-// Helper function to get integer environment variables
-func getIntEnv(key string, defaultValue int) int {
-	env := os.Getenv(key)
-	if env == "" {
-		return defaultValue
-	}
-
-	// Parse the integer value
-	if val, err := strconv.Atoi(env); err == nil {
-		return val
-	}
-
-	return defaultValue
-}
-
-// Helper function to get environment variables
-func getEnv(key, defaultValue string) string {
-	if value := os.Getenv(key); value != "" {
-		return value
-	}
-	return defaultValue
 }
