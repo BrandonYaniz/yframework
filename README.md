@@ -1,44 +1,20 @@
 # yFramework
 
-yFramework is a Go-based framework designed for building robust, maintainable applications with strong foundations in error handling, validation, logging, and database integration.
+`yFramework` (`github.com/BrandonYaniz/yframework`) is an importable, modular Go framework for building web, API, MCP, and background-processing monolith applications targeting FreeBSD, Linux, and macOS.
 
-## Features
+## Core Principles
 
-### Milestone 1: Foundation (Completed)
-- **Repository bootstrap**: Established the module structure
-- **Error model foundation**: Structured error handling with stable codes and public-safe messages
-- **Validation foundation**: Reusable validation primitives with field errors and deterministic output  
-- **Bootstrap logger**: Logger that outputs to stderr for early bootstrapping
+- **Importable Go module** — Applications own `main`, deployment configuration, and binary packaging.
+- **MariaDB only** — InnoDB-backed durability, deterministic forward-only migrations, and separate foreground/background connection pools.
+- **HTTP over UNIX domain sockets** — Designed to sit cleanly behind reverse proxies such as Nginx.
+- **Explicit typed dependencies** — Declarative, DB-free component registration validated and frozen before database mutation; no service locator or global mutable state.
+- **Security by default** — Passkey-only human authentication (v1), opaque hashed bearer tokens, deny-by-default permissions, and standard-library cross-origin protection.
+- **Built-in durable execution & AI/i18n coordination** — Single global durable FIFO background lane, workflows, internal scheduler, safe outbound integrations, SMTP messaging, verified notifications, `yllmd` LLM queue integration, and persistent two-layer localization.
 
-### Milestone 2: MariaDB and Migrations (In Progress)
-- MariaDB connection and configuration utilities
-- Transaction helper functions
-- Migration registry management
-- Database integration components
+## Architecture Documentation
 
-## Architecture
-
-yFramework follows strict architectural boundaries:
-- No framework-owned application `main` or executable templates
-- No service locator or generic dependency bag  
-- No independent component worker pools
-- No direct external transport from components
-- MariaDB only as the relational database
-
-## Getting Started
-
-```go
-import "github.com/BrandonYaniz/yframework"
-```
-
-## Roadmap to v1
-
-1. Complete MariaDB integration and migration system
-2. Add comprehensive documentation
-3. Implement full test coverage for all packages
-4. Add example applications demonstrating usage
-5. Finalize API design and stability
+Full design specifications live under [`docs/architecture/`](docs/architecture/) and [`docs/milestones/`](docs/milestones/).
 
 ## License
 
-MIT License - see LICENSE file for details.
+MIT License — see [LICENSE](LICENSE).

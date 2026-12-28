@@ -1,30 +1,33 @@
-# yFramework agent operating manual (verified continuation)
+# yFramework Development Guide
 
-This is the importable Go framework `github.com/BrandonYaniz/yframework`. Applications own `main`; MariaDB is the only relational database. The authoritative design is `docs/architecture/` and is read-only for ordinary coding tasks. The original 881 tasks and 15 milestone contracts remain intact.
+`github.com/BrandonYaniz/yframework` is an importable, modular Go framework for web, API, MCP, and background-processing monolith applications targeting FreeBSD, Linux, and macOS.
 
-## Start every session
+## Source of Truth
 
-Read `.codex/CONTINUATION/START_HERE.md`, `.codex/INSTRUCTIONS.md`, `.codex/DECISION_AUTHORITY.md`, `.codex/ACCEPTANCE.md`, and the assigned exact original task. Read the relevant source headings and milestone contract, and the matching repair guidance in `.codex/CONTINUATION/AUDIT_AND_REMEDIATION.md`. The earlier `.codex/RECOVERY/` overlay remains a source of correction detail; use the new controller for ordering. One original task per implementation session. The outer controller repeats fresh sessions and independently verifies and records acceptance.
+The authoritative design lives in `docs/architecture/`:
+- `00_FOUNDATION_ARCHITECTURE.md` — Charter, architecture overview, package layout, dependency boundaries
+- `01_CORE_RUNTIME.md` — Components, actions, routes, rendering, widgets, auth/authz, logging, hooks/events
+- `02_DATA_EXECUTION.md` — MariaDB, migrations, caching, transactions, jobs, workflows, scheduler, DB schema
+- `03_SERVICES_CONFIGURATION.md` — LLM (`yllmd`), localization, notifications, messaging, external integrations, TOML config schema
+- `04_IMPLEMENTATION_CODEX.md` — Public Go API skeleton, testing strategy, milestones, acceptance criteria
 
-Use `python3 scripts/yf_devloop.py status` or `python3 scripts/next-task.py --json` to see the next verified-eligible task. Historical `.codex/STATE/completed.md` and the old Markdown verified registry are historical, not the canonical eligibility input. Never append fake completed headings or alter the ledger. Do not mark anything complete yourself. If assigned a review, change no source or Git state; produce only the requested review JSON. If no controller is running, use the /yf-loop instructions to start it from a separate shell; do not create nested OpenCode sessions.
+Compact milestone contracts live in `docs/milestones/01.md` through `15.md`.
 
-## Context budget and implementation
+## Non-Negotiable Architecture Boundaries
 
-Use bounded reads (headings via `rg -n`, exact ranges via `sed -n`). Do not read all five architecture documents or all task files into one local 64K context. Preserve settled source behavior; newer explicit settled clarification wins over older embedded text. Read all applicable subsections in bounded chunks. Do not substitute the task title or generic boilerplate for source detail.
+- **Applications own `main`.** No framework executable binary and no `examples/` directory.
+- **MariaDB only.** InnoDB everywhere; minimum version tracks the FreeBSD ports MariaDB release.
+- **HTTP over UNIX domain sockets** behind an explicit reverse proxy; `serve` runs in foreground.
+- **Explicit typed dependencies.** No service locator, no untyped service bag, no `context.Context` DI bag, no `utils`/`common` dumping-ground packages.
+- **Passive declarative components.** Registration is DB-free, topologically ordered, and frozen before DB mutation.
+- **Component isolation.** Components never open raw external sockets, SMTP, `net/http`, or `yllmd` connections directly; all external I/O flows through typed ports and framework-managed adapters.
+- **No executable logic in MariaDB.** No stored scripts, arbitrary expressions, or template execution from DB rows.
+- **Security boundaries.** Passkey-only human auth in v1 (multiple passkeys, final-passkey guard, no passwords/recovery); opaque hashed bearer tokens; Go 1.25.1+ `http.CrossOriginProtection`; deny-by-default permissions; strict secret redaction across logs, errors, and diagnostics.
+- **Background work.** Single global durable FIFO lane for ordinary background jobs/workflows/schedules/messaging; separate durable outbound FIFO for `yllmd` LLM requests.
 
-Add meaningful tests first for missing behavior, then implement the smallest correct change. Use real MariaDB for locking, migrations, transactions, FK/temporal semantics, and query plans; controlled clocks/transports and no public internet tests. Unit/race/restart/failure tests where applicable. No fake production code, no skipped required integration case, no log-only or always-pass test. Test negative paths and actual side effects. A green exit alone is not acceptance. Keep public API/schema/config/administrator documentation synchronized. See `.codex/CONTINUATION/EVIDENCE_PROTOCOL.md`; write exact task evidence JSON, and let the controller run independent verification, review, commits, and progression. Do not modify or weaken controller/gate manifests to make a failing test pass.
+## Testing Standards
 
-## Architecture boundaries
-
-- No framework-owned `main`, executable template, or public examples tree. Internal consumer fixtures are required and use only public APIs.
-- MariaDB only; FreeBSD-reference compatibility baseline; supported FreeBSD, Linux, macOS. HTTP over configured Unix socket. No hardcoded platform paths/service managers.
-- No arbitrary service locator, generic dependency bag, raw external component transports, independent component worker pools, generic domain CRUD, or executable scripts/expressions stored in MariaDB.
-- Component domain and transitional state remain component-owned; framework owns infrastructure and coordination. Explicit typed dependencies and stable names; deterministic validated registration and freeze before database mutation. Stable persisted/public IDs follow source contracts.
-- Passkeys only for human auth in v1; no password fallback or recovery. No weakening permission/lease/fencing/trust boundaries to pass tests. Production workflow mutation only at final fenced commit. Durable jobs/workflows/schedules/messaging/LLM/localization follow the existing contracts.
-- A change affecting public API, persisted semantics, security, ownership, lifecycle, compatibility, recovery or observable behavior requires settled source authority. On genuine conflict, record exact task, source, alternatives and recommendation in `.codex/STATE/open-decisions.md` and stop the affected task. Private implementation choices preserving contracts are delegated. Do not invent new defaults or change architecture docs.
-
-## Git, database and secret rules
-
-The owner authorized tracking stable `.codex` task/control/evidence files. Never track local credentials, machine-specific private config, raw logs or `.localc`. Historical reports contained an exposed credential: never print it, repeat it, use it, or run the old database script. Require human rotation, sanitized tracked copies, and a dedicated restricted test account. No destructive operation on the primary development or production database. Read test-only env vars defined in the installation instructions; do not open `.env.local`, use fallback application credentials, or put passwords on command lines. Do not read unrelated secret files. Report a real environmental blocker rather than skipping DB acceptance.
-
-Do not stage/commit while the controller is running; the controller creates scoped local implementation and ledger commits after verification. No push, tag, publish, force reset, git clean, history rewrite, or destructive unrelated operations. Release and external signoff remain human-controlled. Do not work on an unrelated dirty tree or concurrently modify another developer's files.
+- Run `go test -race ./...` and `go vet ./...` on every change.
+- Database-sensitive behavior (migrations, advisory locks, transactions, leases, `SKIP LOCKED`, queries) must be verified against a **real isolated MariaDB instance** configured via `YFRAMEWORK_TEST_DB_*` environment variables (never against a shared or production database).
+- Never use `t.Skip` or log-only placeholders to satisfy required milestone or integration gates.
+- Never commit credentials, `.env.local`, or machine-specific secrets.

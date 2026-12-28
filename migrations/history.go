@@ -1,104 +1,115 @@
-// Package migrations provides migration utilities and history tracking.
 package migrations
 
 import (
 	"context"
-	"database/sql"
 	"time"
 
-	"github.com/BrandonYaniz/yframework/errors"
+	yerrors "github.com/BrandonYaniz/yframework/errors"
+	"github.com/BrandonYaniz/yframework/transaction"
 )
 
-// MigrationHistory represents a record of a migration that has been applied.
-type MigrationHistory struct {
-	ID        int64     `db:"id"`
-	Name      string    `db:"name"`
-	Version   int64     `db:"version"`
-	Checksum  string    `db:"checksum"`
-	AppliedAt time.Time `db:"applied_at"`
+// AppliedRecord represents an immutable applied migration row in framework_migrations.
+type AppliedRecord struct {
+	ID         uint64
+	OwnerType  OwnerType
+	OwnerName  string
+	Name       string
+	Checksum   string
+	DurationMS uint64
+	AppliedAt  time.Time
 }
 
-// HistoryStore manages migration history in the database.
-type HistoryStore struct {
-	db *sql.DB
-}
-
-// NewHistoryStore creates a new HistoryStore with the given database connection.
-func NewHistoryStore(db *sql.DB) *HistoryStore {
-	return &HistoryStore{db: db}
-}
-
-// CreateSchema creates the migration history table if it doesn't exist.
-func (h *HistoryStore) CreateSchema() error {
-	query := `
-	CREATE TABLE IF NOT EXISTS framework_migrations (
-		id BIGINT AUTO_INCREMENT PRIMARY KEY,
-		name VARCHAR(255) NOT NULL,
-		version BIGINT NOT NULL,
-		checksum VARCHAR(64) NOT NULL,
-		applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-		UNIQUE KEY unique_migration (name, version)
-	) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`
-
-	_, err := h.db.Exec(query)
-	if err != nil {
-		return errors.NewWithCause("failed to create migration history table", "MIGRATION_HISTORY_CREATE_SCHEMA_FAILED", err)
+// Identity returns the durable identity tuple of the applied record.
+func (r AppliedRecord) Identity() Identity {
+	return Identity{
+		OwnerType: r.OwnerType,
+		OwnerName: r.OwnerName,
+		Name:      r.Name,
 	}
+}
 
+// HistoryStore reads and appends immutable applied records in framework_migrations.
+// Forward-only: applied migration rows are never deleted or silently rewritten.
+type HistoryStore struct{}
+
+// NewHistoryStore constructs a HistoryStore.
+func NewHistoryStore() *HistoryStore {
+	return &HistoryStore{}
+}
+
+// EnsureSchema creates the framework_migrations table if it does not yet exist.
+func (h *HistoryStore) EnsureSchema(ctx context.Context, exec transaction.Executor) error {
+	const ddl = `
+CREATE TABLE IF NOT EXISTS framework_migrations (
+	id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+	owner_type VARCHAR(32) NOT NULL,
+	owner_name VARCHAR(128) NOT NULL,
+	migration_name VARCHAR(191) NOT NULL,
+	checksum CHAR(64) NOT NULL,
+	duration_ms BIGINT UNSIGNED NOT NULL DEFAULT 0,
+	applied_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+	UNIQUE KEY uq_framework_migrations_identity (owner_type, owner_name, migration_name)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`
+
+	if _, err := exec.ExecContext(ctx, ddl); err != nil {
+		return yerrors.Wrap(err, yerrors.CodeMigration, "failed to ensure framework_migrations schema")
+	}
 	return nil
 }
 
-// GetAppliedMigrations returns all applied migrations.
-func (h *HistoryStore) GetAppliedMigrations() ([]MigrationHistory, error) {
-	query := `SELECT id, name, version, checksum, applied_at FROM framework_migrations ORDER BY version, id`
+// TableExists checks without mutating schema whether framework_migrations exists.
+func (h *HistoryStore) TableExists(ctx context.Context, exec transaction.Executor) (bool, error) {
+	const q = `SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'framework_migrations'`
+	var count int
+	if err := exec.QueryRowContext(ctx, q).Scan(&count); err != nil {
+		return false, yerrors.Wrap(err, yerrors.CodeDatabase, "failed to check framework_migrations existence")
+	}
+	return count > 0, nil
+}
 
-	rows, err := h.db.Query(query)
+// ListApplied returns all applied migrations ordered by application ID.
+func (h *HistoryStore) ListApplied(ctx context.Context, exec transaction.Executor) ([]AppliedRecord, error) {
+	const q = `
+SELECT id, owner_type, owner_name, migration_name, checksum, duration_ms, applied_at
+FROM framework_migrations
+ORDER BY id ASC`
+
+	rows, err := exec.QueryContext(ctx, q)
 	if err != nil {
-		return nil, errors.NewWithCause("failed to query migration history", "MIGRATION_HISTORY_QUERY_FAILED", err)
+		return nil, yerrors.Wrap(err, yerrors.CodeMigration, "failed to query framework_migrations")
 	}
 	defer rows.Close()
 
-	var migrations []MigrationHistory
+	var records []AppliedRecord
 	for rows.Next() {
-		var m MigrationHistory
-		if err := rows.Scan(&m.ID, &m.Name, &m.Version, &m.Checksum, &m.AppliedAt); err != nil {
-			return nil, errors.NewWithCause("failed to scan migration history row", "MIGRATION_HISTORY_SCAN_FAILED", err)
+		var rec AppliedRecord
+		var ownerType string
+		if err := rows.Scan(&rec.ID, &ownerType, &rec.OwnerName, &rec.Name, &rec.Checksum, &rec.DurationMS, &rec.AppliedAt); err != nil {
+			return nil, yerrors.Wrap(err, yerrors.CodeMigration, "failed to scan framework_migrations row")
 		}
-		migrations = append(migrations, m)
+		rec.OwnerType = OwnerType(ownerType)
+		records = append(records, rec)
 	}
-
 	if err := rows.Err(); err != nil {
-		return nil, errors.NewWithCause("error iterating migration history rows", "MIGRATION_HISTORY_ITERATE_FAILED", err)
+		return nil, yerrors.Wrap(err, yerrors.CodeMigration, "failed iterating framework_migrations rows")
 	}
-
-	return migrations, nil
+	return records, nil
 }
 
-// ListApplied returns all applied migrations (alias for GetAppliedMigrations).
-func (h *HistoryStore) ListApplied(ctx context.Context) ([]MigrationHistory, error) {
-	return h.GetAppliedMigrations()
-}
-
-// MarkMigrationApplied records a migration as applied in the history.
-func (h *HistoryStore) MarkMigrationApplied(name string, version int64, checksum string) error {
-	query := `INSERT INTO framework_migrations (name, version, checksum) VALUES (?, ?, ?)`
-
-	_, err := h.db.Exec(query, name, version, checksum)
-	if err != nil {
-		return errors.NewWithCause("failed to mark migration as applied", "MIGRATION_HISTORY_MARK_APPLIED_FAILED", err)
+// RecordApplied inserts a newly succeeded migration into framework_migrations.
+func (h *HistoryStore) RecordApplied(ctx context.Context, exec transaction.Executor, id Identity, checksum string, duration time.Duration) error {
+	if len(checksum) != 64 {
+		return yerrors.New(yerrors.CodeMigration, "migration checksum must be a 64-character hex SHA-256 digest")
 	}
-
-	return nil
-}
-
-// MarkMigrationRolledBack removes a migration from the history.
-func (h *HistoryStore) MarkMigrationRolledBack(name string, version int64) error {
-	query := `DELETE FROM framework_migrations WHERE name = ? AND version = ?`
-
-	_, err := h.db.Exec(query, name, version)
-	if err != nil {
-		return errors.NewWithCause("failed to mark migration as rolled back", "MIGRATION_HISTORY_MARK_ROLLED_BACK_FAILED", err)
+	ms := uint64(0)
+	if duration > 0 {
+		ms = uint64(duration.Milliseconds())
 	}
-
+	const q = `
+INSERT INTO framework_migrations (owner_type, owner_name, migration_name, checksum, duration_ms)
+VALUES (?, ?, ?, ?, ?)`
+	if _, err := exec.ExecContext(ctx, q, string(id.OwnerType), id.OwnerName, id.Name, checksum, ms); err != nil {
+		return yerrors.Wrap(err, yerrors.CodeMigration, "failed to record applied migration")
+	}
 	return nil
 }

@@ -1,287 +1,102 @@
 package validation
 
 import (
-	"errors"
-	"strings"
 	"testing"
+	"time"
+
+	yerrors "github.com/BrandonYaniz/yframework/errors"
 )
 
-func TestValidationError(t *testing.T) {
-	err := &ValidationError{
-		Field:   "username",
-		Message: "must not be empty",
-		Code:    "USERNAME_REQUIRED",
+func TestCollectorDeterministicAggregation(t *testing.T) {
+	c := New()
+	c.Required("name", "   ")
+	c.MinLen("title", "ab", 3)
+	c.MaxLen("slug", "abcdef", 4)
+	c.BetweenLen("code", "x", 2, 5)
+	c.PositiveInt("limit", 0)
+	c.NonNegativeInt("idle", -1)
+	c.PositiveDuration("timeout", 0)
+	c.NonNegativeDuration("ttl", -time.Second)
+	OneOf(c, "mode", "turbo", "normal", "reduced", "hold")
+
+	if !c.HasErrors() {
+		t.Fatalf("expected errors")
+	}
+	if c.Len() != 9 {
+		t.Fatalf("got %d errors, want 9", c.Len())
 	}
 
-	expected := "validation error on field 'username': must not be empty"
-	if err.Error() != expected {
-		t.Errorf("Expected '%s', got '%s'", expected, err.Error())
+	err := c.Err()
+	if !yerrors.IsCode(err, yerrors.CodeValidationFailed) {
+		t.Fatalf("expected CodeValidationFailed, got %v", err)
 	}
-}
-
-func TestIsValidationError(t *testing.T) {
-	err := &ValidationError{
-		Field:   "email",
-		Message: "invalid format",
-		Code:    "EMAIL_INVALID",
+	fields := yerrors.FieldsOf(err)
+	wantCodes := []string{
+		"required",
+		"min_length",
+		"max_length",
+		"length_out_of_range",
+		"must_be_positive",
+		"must_be_non_negative",
+		"must_be_positive",
+		"must_be_non_negative",
+		"invalid_choice",
 	}
-
-	if !IsValidationError(err) {
-		t.Errorf("Expected validation error to be detected")
-	}
-
-	regularErr := errors.New("regular error")
-	if IsValidationError(regularErr) {
-		t.Errorf("Expected regular error not to be detected as validation error")
-	}
-}
-
-func TestValidationErrors(t *testing.T) {
-	errors := &ValidationErrors{}
-
-	// Test empty validation errors
-	if errors.Error() != "" {
-		t.Errorf("Expected empty error string, got '%s'", errors.Error())
-	}
-
-	if errors.HasErrors() {
-		t.Error("Expected no errors")
-	}
-
-	if errors.Len() != 0 {
-		t.Errorf("Expected 0 errors, got %d", errors.Len())
-	}
-
-	// Add some errors
-	errors.Add("username", "must not be empty", "USERNAME_REQUIRED")
-	errors.Add("email", "invalid format", "EMAIL_INVALID")
-
-	if !errors.HasErrors() {
-		t.Error("Expected errors to be present")
-	}
-
-	if errors.Len() != 2 {
-		t.Errorf("Expected 2 errors, got %d", errors.Len())
-	}
-
-	// Test error string
-	errorString := errors.Error()
-	if errorString == "" {
-		t.Error("Expected non-empty error string")
-	}
-
-	if !strings.Contains(errorString, "username") || !strings.Contains(errorString, "email") {
-		t.Errorf("Error string should contain field names: %s", errorString)
+	for i, want := range wantCodes {
+		if fields[i].Code != want {
+			t.Errorf("field[%d] (%s): got code %q, want %q", i, fields[i].Field, fields[i].Code, want)
+		}
 	}
 }
 
-func TestValidationErrorsIs(t *testing.T) {
-	errors := &ValidationErrors{}
-	errors.Add("username", "must not be empty", "USERNAME_REQUIRED")
-	errors.Add("email", "invalid format", "EMAIL_INVALID")
-
-	if !errors.HasCode("USERNAME_REQUIRED") {
-		t.Error("Expected to find USERNAME_REQUIRED code")
-	}
-
-	if errors.HasCode("NON_EXISTENT_CODE") {
-		t.Error("Expected to not find NON_EXISTENT_CODE code")
+func TestUnicodeLengthCounting(t *testing.T) {
+	c := New()
+	c.BetweenLen("word", "café", 4, 4) // 4 runes, 5 UTF-8 bytes
+	if c.HasErrors() {
+		t.Fatalf("expected rune count 4 to pass, got %v", c.Err())
 	}
 }
 
-func TestValidate(t *testing.T) {
-	// Test with no validators
-	result := Validate()
-	if result.HasErrors() {
-		t.Error("Expected no errors with no validators")
+func TestStrictNumericParsingRejectsTrailingGarbage(t *testing.T) {
+	badInts := []string{"", " 42", "42 ", "123abc", "12.3", "99999999999999999999999"}
+	for _, s := range badInts {
+		if _, err := ParseIntStrict(s); err == nil {
+			t.Errorf("ParseIntStrict(%q) should have failed", s)
+		}
+	}
+	if v, err := ParseIntStrict("-42"); err != nil || v != -42 {
+		t.Fatalf("ParseIntStrict(-42) = (%d, %v)", v, err)
 	}
 
-	// Test with one validator that passes
-	validator1 := func() *ValidationErrors {
-		return &ValidationErrors{}
+	badFloats := []string{"", " 1.5", "1.5 ", "1.5px", "NaN", "Inf", "-Inf"}
+	for _, s := range badFloats {
+		if _, err := ParseFloatStrict(s); err == nil {
+			t.Errorf("ParseFloatStrict(%q) should have failed", s)
+		}
 	}
-
-	result = Validate(validator1)
-	if result.HasErrors() {
-		t.Error("Expected no errors with passing validator")
-	}
-
-	// Test with one validator that fails
-	validator2 := func() *ValidationErrors {
-		errors := &ValidationErrors{}
-		errors.Add("username", "must not be empty", "USERNAME_REQUIRED")
-		return errors
-	}
-
-	result = Validate(validator2)
-	if !result.HasErrors() {
-		t.Error("Expected errors with failing validator")
-	}
-
-	if result.Len() != 1 {
-		t.Errorf("Expected 1 error, got %d", result.Len())
+	if v, err := ParseFloatStrict("3.25"); err != nil || v != 3.25 {
+		t.Fatalf("ParseFloatStrict(3.25) = (%f, %v)", v, err)
 	}
 }
 
-func TestRequired(t *testing.T) {
-	// Test valid value
-	errors := Required("valid", "username", "USERNAME_REQUIRED")
-	if errors.HasErrors() {
-		t.Error("Expected no errors for valid value")
-	}
+func TestEmailIdentifierAndOrigin(t *testing.T) {
+	c := New()
+	c.Email("good", "user@example.com")
+	c.Email("bad_name", "Bob <user@example.com>")
+	c.Email("bad_space", " user@example.com ")
+	c.Email("bad_domain", "user@localhost")
 
-	// Test empty value
-	errors = Required("", "username", "USERNAME_REQUIRED")
-	if !errors.HasErrors() {
-		t.Error("Expected error for empty value")
-	}
+	c.Identifier("good_id", "article.article_list-v1")
+	c.Identifier("bad_upper", "ArticleList")
+	c.Identifier("bad_empty", "")
 
-	if errors.Len() != 1 {
-		t.Errorf("Expected 1 error, got %d", errors.Len())
-	}
+	c.Origin("good_origin", "https://www.archivenine.com:8443")
+	c.Origin("bad_path", "https://www.archivenine.com/admin")
+	c.Origin("bad_scheme", "ftp://example.com")
+	c.Origin("bad_user", "https://u:p@example.com")
 
-	// Test whitespace-only value
-	errors = Required("   ", "username", "USERNAME_REQUIRED")
-	if !errors.HasErrors() {
-		t.Error("Expected error for whitespace-only value")
-	}
-}
-
-func TestEmail(t *testing.T) {
-	// Test valid email
-	errors := Email("test@example.com", "email", "EMAIL_INVALID")
-	if errors.HasErrors() {
-		t.Error("Expected no errors for valid email")
-	}
-
-	// Test invalid email
-	errors = Email("invalid-email", "email", "EMAIL_INVALID")
-	if !errors.HasErrors() {
-		t.Error("Expected error for invalid email")
-	}
-
-	// Test empty email (should not fail validation)
-	errors = Email("", "email", "EMAIL_INVALID")
-	if errors.HasErrors() {
-		t.Error("Expected no errors for empty email")
-	}
-}
-
-func TestMinLength(t *testing.T) {
-	// Test valid length
-	errors := MinLength("valid", "username", "USERNAME_TOO_SHORT", 3)
-	if errors.HasErrors() {
-		t.Error("Expected no errors for valid length")
-	}
-
-	// Test too short
-	errors = MinLength("ab", "username", "USERNAME_TOO_SHORT", 3)
-	if !errors.HasErrors() {
-		t.Error("Expected error for too short value")
-	}
-}
-
-func TestMaxLength(t *testing.T) {
-	// Test valid length
-	errors := MaxLength("valid", "username", "USERNAME_TOO_LONG", 10)
-	if errors.HasErrors() {
-		t.Error("Expected no errors for valid length")
-	}
-
-	// Test too long
-	errors = MaxLength("this-is-too-long", "username", "USERNAME_TOO_LONG", 5)
-	if !errors.HasErrors() {
-		t.Error("Expected error for too long value")
-	}
-}
-
-func TestBetweenLength(t *testing.T) {
-	// Test valid length
-	errors := BetweenLength("valid", "username", "USERNAME_INVALID_LENGTH", 3, 10)
-	if errors.HasErrors() {
-		t.Error("Expected no errors for valid length")
-	}
-
-	// Test too short
-	errors = BetweenLength("ab", "username", "USERNAME_INVALID_LENGTH", 3, 10)
-	if !errors.HasErrors() {
-		t.Error("Expected error for too short value")
-	}
-
-	// Test too long
-	errors = BetweenLength("this-is-too-long", "username", "USERNAME_INVALID_LENGTH", 3, 10)
-	if !errors.HasErrors() {
-		t.Error("Expected error for too long value")
-	}
-}
-
-func TestInteger(t *testing.T) {
-	// Test valid integer
-	errors := Integer("123", "age", "AGE_NOT_INTEGER")
-	if errors.HasErrors() {
-		t.Error("Expected no errors for valid integer")
-	}
-
-	// Test invalid integer
-	errors = Integer("not-an-integer", "age", "AGE_NOT_INTEGER")
-	if !errors.HasErrors() {
-		t.Error("Expected error for invalid integer")
-	}
-
-	// Test empty value (should not fail validation)
-	errors = Integer("", "age", "AGE_NOT_INTEGER")
-	if errors.HasErrors() {
-		t.Error("Expected no errors for empty value")
-	}
-}
-
-func TestFloat(t *testing.T) {
-	// Test valid float
-	errors := Float("123.45", "price", "PRICE_NOT_FLOAT")
-	if errors.HasErrors() {
-		t.Error("Expected no errors for valid float")
-	}
-
-	// Test invalid float
-	errors = Float("not-a-float", "price", "PRICE_NOT_FLOAT")
-	if !errors.HasErrors() {
-		t.Error("Expected error for invalid float")
-	}
-
-	// Test empty value (should not fail validation)
-	errors = Float("", "price", "PRICE_NOT_FLOAT")
-	if errors.HasErrors() {
-		t.Error("Expected no errors for empty value")
-	}
-}
-
-func TestValidationAggregation(t *testing.T) {
-	// Test combining multiple validators
-	validateUsername := func() *ValidationErrors {
-		return Validate(
-			func() *ValidationErrors { return Required("test", "username", "USERNAME_REQUIRED") },
-			func() *ValidationErrors { return MinLength("test", "username", "USERNAME_TOO_SHORT", 3) },
-		)
-	}
-
-	result := validateUsername()
-	if result.HasErrors() {
-		t.Error("Expected no errors for valid username")
-	}
-
-	validateInvalidUsername := func() *ValidationErrors {
-		return Validate(
-			func() *ValidationErrors { return Required("", "username", "USERNAME_REQUIRED") },
-			func() *ValidationErrors { return MinLength("ab", "username", "USERNAME_TOO_SHORT", 3) },
-		)
-	}
-
-	result = validateInvalidUsername()
-	if !result.HasErrors() {
-		t.Error("Expected errors for invalid username")
-	}
-
-	if result.Len() != 2 {
-		t.Errorf("Expected 2 errors, got %d", result.Len())
+	fields := c.Fields()
+	if len(fields) != 8 {
+		t.Fatalf("expected 8 failures, got %d: %+v", len(fields), fields)
 	}
 }

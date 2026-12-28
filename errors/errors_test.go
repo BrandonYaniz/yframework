@@ -1,121 +1,100 @@
 package errors
 
 import (
-	"errors"
+	stderrors "errors"
+	"fmt"
+	"net/http"
+	"strings"
 	"testing"
 )
 
-func TestFrameworkError(t *testing.T) {
-	err := &FrameworkError{
-		Message: "test error",
-		Code:    "TEST_ERROR",
+func TestNewAndDefaults(t *testing.T) {
+	err := New(CodeNotFound, "article not found")
+	if err.Code != CodeNotFound {
+		t.Fatalf("got code %q, want %q", err.Code, CodeNotFound)
 	}
-
-	if err.Error() != "test error" {
-		t.Errorf("Expected 'test error', got '%s'", err.Error())
+	if err.HTTPStatus != http.StatusNotFound {
+		t.Fatalf("got status %d, want %d", err.HTTPStatus, http.StatusNotFound)
 	}
-
-	cause := errors.New("underlying error")
-	err.Cause = cause
-	if err.Unwrap() != cause {
-		t.Errorf("Expected underlying error to be returned")
+	if err.PublicMessage() != "article not found" {
+		t.Fatalf("got message %q", err.PublicMessage())
 	}
-}
-
-func TestNewFrameworkError(t *testing.T) {
-	err := New("test message", "TEST_CODE")
-
-	if err.Message != "test message" {
-		t.Errorf("Expected message 'test message', got '%s'", err.Message)
+	if err.Retryable {
+		t.Fatalf("expected non-retryable by default")
 	}
-
-	if err.Code != "TEST_CODE" {
-		t.Errorf("Expected code 'TEST_CODE', got '%s'", err.Code)
+	if !IsCode(err, CodeNotFound) {
+		t.Fatalf("expected IsCode to match CodeNotFound")
+	}
+	if !stderrors.Is(err, &Error{Code: CodeNotFound}) {
+		t.Fatalf("expected stderrors.Is sentinel match on Code")
 	}
 }
 
-func TestNewWithCause(t *testing.T) {
-	cause := errors.New("underlying cause")
-	err := NewWithCause("test message", "TEST_CODE", cause)
+func TestWrapHidesCauseFromPublicSurfaces(t *testing.T) {
+	secretCause := stderrors.New("dial tcp 10.0.0.5:3306: password=supersecretvalue")
+	err := Wrap(secretCause, CodeDatabase, "database operation failed", WithRetryable(true))
 
-	if err.Message != "test message" {
-		t.Errorf("Expected message 'test message', got '%s'", err.Message)
+	if strings.Contains(err.Error(), "supersecretvalue") {
+		t.Fatalf("Error() leaked internal cause: %s", err.Error())
 	}
-
-	if err.Code != "TEST_CODE" {
-		t.Errorf("Expected code 'TEST_CODE', got '%s'", err.Code)
+	if strings.Contains(err.PublicMessage(), "supersecretvalue") {
+		t.Fatalf("PublicMessage() leaked internal cause: %s", err.PublicMessage())
 	}
-
-	if err.Cause != cause {
-		t.Errorf("Expected cause to be set")
+	if PublicMessageOf(err) != "database operation failed" {
+		t.Fatalf("unexpected PublicMessageOf: %q", PublicMessageOf(err))
 	}
-}
-
-func TestIs(t *testing.T) {
-	err := New("test message", "TEST_CODE")
-
-	if !Is(err, "TEST_CODE") {
-		t.Error("Expected error to match code")
+	if !stderrors.Is(err, secretCause) {
+		t.Fatalf("expected Unwrap chain to preserve cause")
 	}
-
-	if Is(err, "DIFFERENT_CODE") {
-		t.Error("Expected error to not match different code")
+	if !IsRetryable(err) {
+		t.Fatalf("expected retryable=true")
 	}
-
-	// Test with wrapped error - this is the expected behavior for our custom Is function
-	// Since we're checking by type and code, it should work correctly when the error is directly of FrameworkError type
-	// For wrapped errors, users should check the original error or use errors.Is()
-	cause := New("underlying", "UNDERLYING_CODE")
-	wrappedErr := NewWithCause("wrapped", "WRAPPED_CODE", cause)
-
-	// The Is function should work for direct matches
-	if !Is(wrappedErr, "WRAPPED_CODE") {
-		t.Error("Expected wrapped error to match its own code")
+	chain := ErrorChain(err)
+	if len(chain) != 2 {
+		t.Fatalf("expected chain of length 2, got %d: %v", len(chain), chain)
 	}
 }
 
-func TestValidationError(t *testing.T) {
-	err := &ValidationError{
-		Field:   "username",
-		Message: "must not be empty",
-		Code:    "VALIDATION_ERROR",
+func TestPlainErrorDoesNotLeakViaPublicMessageOf(t *testing.T) {
+	raw := stderrors.New("sql: duplicate key on secret_token_hash")
+	if msg := PublicMessageOf(raw); msg != "internal server error" {
+		t.Fatalf("got %q, want generic internal server error", msg)
 	}
-
-	expected := "validation error on field 'username': must not be empty"
-	if err.Error() != expected {
-		t.Errorf("Expected '%s', got '%s'", expected, err.Error())
+	if code := CodeOf(raw); code != CodeInternal {
+		t.Fatalf("got code %q, want %q", code, CodeInternal)
 	}
-}
-
-func TestNewValidationError(t *testing.T) {
-	err := NewValidationError("email", "invalid format", "EMAIL_INVALID")
-
-	if err.Field != "email" {
-		t.Errorf("Expected field 'email', got '%s'", err.Field)
-	}
-
-	if err.Message != "invalid format" {
-		t.Errorf("Expected message 'invalid format', got '%s'", err.Message)
-	}
-
-	if err.Code != "EMAIL_INVALID" {
-		t.Errorf("Expected code 'EMAIL_INVALID', got '%s'", err.Code)
+	if status := HTTPStatusOf(raw); status != http.StatusInternalServerError {
+		t.Fatalf("got status %d, want 500", status)
 	}
 }
 
-func TestIsValidationError(t *testing.T) {
-	err := &ValidationError{
-		Field:   "email",
-		Message: "invalid format",
-		Code:    "EMAIL_INVALID",
+func TestWrappedInFmtErrorfStillInspectable(t *testing.T) {
+	base := New(CodeForbidden, "cannot edit record")
+	wrapped := fmt.Errorf("handler failed: %w", base)
+	if !IsCode(wrapped, CodeForbidden) {
+		t.Fatalf("IsCode failed through fmt.Errorf wrap")
 	}
-
-	if !IsValidationError(err) {
-		t.Errorf("Expected validation error to be detected")
+	if HTTPStatusOf(wrapped) != http.StatusForbidden {
+		t.Fatalf("HTTPStatusOf got %d, want 403", HTTPStatusOf(wrapped))
 	}
+}
 
-	regularErr := errors.New("regular error")
-	if IsValidationError(regularErr) {
-		t.Errorf("Expected regular error not to be detected as validation error")
+func TestFieldsDefensiveCopy(t *testing.T) {
+	err := New(
+		CodeValidationFailed,
+		"invalid request",
+		WithField("email", "invalid_email", "must be a valid email"),
+		WithStatus(http.StatusBadRequest),
+	)
+	if err.HTTPStatus != http.StatusBadRequest {
+		t.Fatalf("WithStatus override failed: got %d", err.HTTPStatus)
+	}
+	fields := FieldsOf(err)
+	if len(fields) != 1 || fields[0].Field != "email" || fields[0].Code != "invalid_email" {
+		t.Fatalf("unexpected fields: %+v", fields)
+	}
+	fields[0].Field = "mutated"
+	if FieldsOf(err)[0].Field != "email" {
+		t.Fatalf("FieldsOf did not return a defensive copy")
 	}
 }

@@ -1,165 +1,224 @@
-// Package migrations provides migration utilities and history tracking.
 package migrations
 
 import (
 	"context"
 	"database/sql"
 	"fmt"
-	"sort"
+	"strings"
 	"time"
 
-	"github.com/BrandonYaniz/yframework/errors"
+	yerrors "github.com/BrandonYaniz/yframework/errors"
+	"github.com/BrandonYaniz/yframework/logging"
+	"github.com/BrandonYaniz/yframework/mariadb"
 )
 
-// Runner executes migrations against the database.
+// RunnerOptions configures deterministic migration execution.
+type RunnerOptions struct {
+	LockName    string
+	LockTimeout time.Duration
+	MinVersion  mariadb.Version
+	Logger      logging.Logger
+}
+
+// RunReport summarizes a completed Migrate execution.
+type RunReport struct {
+	ServerInfo mariadb.ServerInfo
+	Applied    []Identity
+	Skipped    []Identity
+}
+
+// Runner executes registered migrations deterministically under a pinned MariaDB advisory lock.
 type Runner struct {
-	db           *sql.DB
-	historyStore *HistoryStore
-	lock         *AdvisoryLock
-	migrations   []*Migration // This references Migration from registry.go
-	timeout      time.Duration
-	maxRetries   int
-	retryDelay   time.Duration
+	db       *sql.DB
+	registry *Registry
+	history  *HistoryStore
+	opts     RunnerOptions
 }
 
-// NewRunner creates a new migration runner.
-func NewRunner(db *sql.DB, historyStore *HistoryStore, lock *AdvisoryLock) *Runner {
+// NewRunner creates a Runner for db and registry.
+func NewRunner(db *sql.DB, registry *Registry, opts RunnerOptions) *Runner {
+	if opts.LockName == "" {
+		opts.LockName = DefaultLockName
+	}
+	if opts.LockTimeout == 0 {
+		opts.LockTimeout = 30 * time.Second
+	}
+	if opts.MinVersion.Major == 0 {
+		opts.MinVersion = mariadb.MinSupportedVersion
+	}
 	return &Runner{
-		db:           db,
-		historyStore: historyStore,
-		lock:         lock,
-		migrations:   make([]*Migration, 0),
-		timeout:      30 * time.Second,
-		maxRetries:   3,
-		retryDelay:   1 * time.Second,
+		db:       db,
+		registry: registry,
+		history:  NewHistoryStore(),
+		opts:     opts,
 	}
 }
 
-// AddMigration adds a migration to the runner.
-func (r *Runner) AddMigration(migration *Migration) {
-	r.migrations = append(r.migrations, migration)
-}
+// Run verifies MariaDB compatibility, acquires the dedicated advisory lock,
+// pre-validates all applied checksums, and executes pending migrations in canonical order.
+//
+// Applied migrations are recorded only after execution and optional verification succeed.
+// Forward-only: if a migration fails, earlier succeeded migrations remain applied and the
+// failing migration is never marked applied.
+func (r *Runner) Run(ctx context.Context, componentOrder []string) (RunReport, error) {
+	if r.db == nil {
+		return RunReport{}, yerrors.New(yerrors.CodeDatabase, "database connection is nil")
+	}
+	if r.registry == nil {
+		return RunReport{}, yerrors.New(yerrors.CodeMigration, "migration registry is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 
-// Run applies all pending migrations.
-func (r *Runner) Run(ctx context.Context) error {
-	// Acquire lock
-	acquired, err := r.lock.Acquire(ctx, r.timeout)
+	ordered, err := r.registry.Ordered(componentOrder)
 	if err != nil {
-		return errors.NewWithCause("failed to acquire migration lock", "MIGRATION_LOCK_ACQUIRE_FAILED", err)
+		return RunReport{}, err
 	}
-	if !acquired {
-		return errors.New("migration lock already held by another process", "MIGRATION_LOCK_HELD")
+
+	// Step 1: Verify MariaDB release and required capabilities BEFORE acquiring lock or mutating schema.
+	serverInfo, err := mariadb.VerifyCompatibility(ctx, r.db, r.opts.MinVersion)
+	if err != nil {
+		return RunReport{}, err
+	}
+
+	// Step 2: Acquire session-scoped advisory lock on a dedicated pinned connection.
+	guard, err := AcquireLock(ctx, r.db, r.opts.LockName, r.opts.LockTimeout)
+	if err != nil {
+		return RunReport{}, err
 	}
 	defer func() {
-		// Release lock on exit
-		lockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		relCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		r.lock.Release(lockCtx)
+		_ = guard.Release(relCtx)
 	}()
 
-	// Get applied migrations
-	appliedMigrations, err := r.historyStore.GetAppliedMigrations()
+	conn := guard.Conn()
+
+	// Step 3: Ensure framework_migrations exists on the pinned connection.
+	if err := r.history.EnsureSchema(ctx, conn); err != nil {
+		return RunReport{}, err
+	}
+
+	// Step 4: Load applied history and pre-validate ALL checksums before running any DDL.
+	appliedRows, err := r.history.ListApplied(ctx, conn)
 	if err != nil {
-		return errors.NewWithCause("failed to get applied migrations", "MIGRATION_HISTORY_GET_FAILED", err)
+		return RunReport{}, err
+	}
+	appliedByID := make(map[Identity]AppliedRecord, len(appliedRows))
+	for _, rec := range appliedRows {
+		appliedByID[rec.Identity()] = rec
 	}
 
-	// Create a map of applied migrations for quick lookup
-	appliedMap := make(map[string]bool)
-	for _, m := range appliedMigrations {
-		appliedMap[fmt.Sprintf("%s:%d", m.Name, m.Version)] = true
-	}
-
-	// Sort pending migrations by version
-	sort.Slice(r.migrations, func(i, j int) bool {
-		return r.migrations[i].Version < r.migrations[j].Version
-	})
-
-	// Run pending migrations
-	for _, migration := range r.migrations {
-		key := fmt.Sprintf("%s:%d", migration.Name, migration.Version)
-		if _, exists := appliedMap[key]; exists {
-			continue // Migration already applied
-		}
-
-		// Execute the actual DDL operations first
-		err = r.executeMigration(ctx, migration)
-		if err != nil {
-			return errors.NewWithCause("failed to execute migration", "MIGRATION_EXECUTE_FAILED", err)
-		}
-
-		// Now mark as applied in history store AFTER executing DDL
-		if err := r.historyStore.MarkMigrationApplied(migration.Name, int64(migration.Version), string(migration.Checksum[:])); err != nil {
-			return errors.NewWithCause(fmt.Sprintf("failed to mark migration %s as applied", migration.Name), "MIGRATION_HISTORY_MARK_FAILED", err)
+	for _, def := range ordered {
+		id := def.Identity()
+		if rec, ok := appliedByID[id]; ok {
+			expected := def.Checksum()
+			if rec.Checksum != expected {
+				return RunReport{}, yerrors.New(
+					yerrors.CodeMigration,
+					fmt.Sprintf("migration checksum drift detected for %s (applied=%s registered=%s)", id, rec.Checksum, expected),
+				)
+			}
 		}
 	}
 
-	return nil
+	report := RunReport{ServerInfo: serverInfo}
+
+	// Step 5: Execute pending migrations sequentially on the pinned lock connection.
+	for _, def := range ordered {
+		id := def.Identity()
+		if _, already := appliedByID[id]; already {
+			report.Skipped = append(report.Skipped, id)
+			continue
+		}
+
+		if err := guard.VerifyHeld(ctx); err != nil {
+			return report, err
+		}
+
+		checksum := def.Checksum()
+		start := time.Now()
+		r.logInfo(ctx, "migration.started", "starting migration", id, checksum, 0)
+
+		if err := executeDefinition(ctx, conn, def); err != nil {
+			r.logError(ctx, "migration.failed", "migration execution failed", id, checksum, time.Since(start), err)
+			return report, yerrors.Wrap(err, yerrors.CodeMigration, fmt.Sprintf("migration %s failed", id))
+		}
+
+		if def.Verify != nil {
+			if err := def.Verify(ctx, conn); err != nil {
+				r.logError(ctx, "migration.verify_failed", "migration verification failed", id, checksum, time.Since(start), err)
+				return report, yerrors.Wrap(err, yerrors.CodeMigration, fmt.Sprintf("migration %s verification failed", id))
+			}
+		}
+
+		if err := guard.VerifyHeld(ctx); err != nil {
+			return report, err
+		}
+
+		elapsed := time.Since(start)
+		if err := r.history.RecordApplied(ctx, conn, id, checksum, elapsed); err != nil {
+			r.logError(ctx, "migration.record_failed", "failed recording applied migration", id, checksum, elapsed, err)
+			return report, err
+		}
+
+		report.Applied = append(report.Applied, id)
+		r.logInfo(ctx, "migration.completed", "migration applied", id, checksum, elapsed)
+	}
+
+	return report, nil
 }
 
-// Rollback rolls back the last applied migration.
-func (r *Runner) Rollback(ctx context.Context) error {
-	// Acquire lock
-	acquired, err := r.lock.Acquire(ctx, r.timeout)
-	if err != nil {
-		return errors.NewWithCause("failed to acquire migration lock", "MIGRATION_LOCK_ACQUIRE_FAILED", err)
+func executeDefinition(ctx context.Context, conn *sql.Conn, def Definition) error {
+	if def.Up != nil {
+		return def.Up(ctx, conn)
 	}
-	if !acquired {
-		return errors.New("migration lock already held by another process", "MIGRATION_LOCK_HELD")
+	if len(def.Statements) > 0 {
+		for i, stmt := range def.Statements {
+			trimmed := strings.TrimSpace(stmt)
+			if trimmed == "" {
+				continue
+			}
+			if _, err := conn.ExecContext(ctx, trimmed); err != nil {
+				return fmt.Errorf("statement %d failed: %w", i+1, err)
+			}
+		}
+		return nil
 	}
-	defer func() {
-		// Release lock on exit
-		lockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		r.lock.Release(lockCtx)
-	}()
-
-	// Get applied migrations ordered by version descending (most recent first)
-	appliedMigrations, err := r.historyStore.GetAppliedMigrations()
-	if err != nil {
-		return errors.NewWithCause("failed to get applied migrations", "MIGRATION_HISTORY_GET_FAILED", err)
+	trimmed := strings.TrimSpace(def.Source)
+	if trimmed == "" {
+		return fmt.Errorf("empty migration source")
 	}
-
-	if len(appliedMigrations) == 0 {
-		return errors.New("no migrations to rollback", "MIGRATION_NO_MIGRATIONS")
-	}
-
-	// Get the most recent migration
-	lastMigration := appliedMigrations[len(appliedMigrations)-1]
-
-	// Find the matching migration definition (this would normally be in a registry)
-	// For now, we just mark it as rolled back in history
-	if err := r.historyStore.MarkMigrationRolledBack(lastMigration.Name, int64(lastMigration.Version)); err != nil {
-		return errors.NewWithCause("failed to mark migration as rolled back", "MIGRATION_HISTORY_MARK_ROLLED_BACK_FAILED", err)
-	}
-
-	return nil
+	_, err := conn.ExecContext(ctx, trimmed)
+	return err
 }
 
-// executeMigration executes the actual DDL operations for a migration.
-// This is a stub implementation - in a real system, this would contain
-// the actual SQL statements for each migration.
-func (r *Runner) executeMigration(ctx context.Context, migration *Migration) error {
-	// In a real implementation, this would:
-	// 1. Execute the actual DDL operations for the migration
-	// 2. Handle errors appropriately
-	// 3. Potentially support transaction rollback
+func (r *Runner) logInfo(ctx context.Context, event, msg string, id Identity, checksum string, d time.Duration) {
+	if r.opts.Logger == nil {
+		return
+	}
+	r.opts.Logger.Info(ctx, event, msg,
+		logging.String("component", "migrations"),
+		logging.String("owner_type", string(id.OwnerType)),
+		logging.String("owner_name", id.OwnerName),
+		logging.String("migration_name", id.Name),
+		logging.String("checksum", checksum),
+		logging.DurationUS("duration_us", d),
+	)
+}
 
-	// For now, we'll just return nil as a placeholder
-	// In practice, this would contain logic like:
-	//
-	// tx, err := r.db.BeginTx(ctx, nil)
-	// if err != nil {
-	//     return err
-	// }
-	// defer tx.Rollback()
-	//
-	// // Execute migration SQL statements
-	// _, err = tx.ExecContext(ctx, migration.SQLStatement)
-	// if err != nil {
-	//     return err
-	// }
-	//
-	// return tx.Commit()
-
-	return nil
+func (r *Runner) logError(ctx context.Context, event, msg string, id Identity, checksum string, d time.Duration, err error) {
+	if r.opts.Logger == nil {
+		return
+	}
+	r.opts.Logger.Error(ctx, event, msg,
+		logging.String("component", "migrations"),
+		logging.String("owner_type", string(id.OwnerType)),
+		logging.String("owner_name", id.OwnerName),
+		logging.String("migration_name", id.Name),
+		logging.String("checksum", checksum),
+		logging.DurationUS("duration_us", d),
+		logging.Err(err),
+	)
 }
