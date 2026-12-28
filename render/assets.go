@@ -37,8 +37,8 @@ type Asset struct {
 // AssetSet collects required assets for a page, deduplicates by ID, preserves
 // deterministic dependency order, and separates head and footer tags.
 type AssetSet struct {
-	seen   map[string]Asset
-	order  []string
+	seen  map[string]Asset
+	order []string
 }
 
 // NewAssetSet creates an empty per-request AssetSet.

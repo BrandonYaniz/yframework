@@ -17,7 +17,7 @@ import (
 
 func TestHTMLRendererPrecedenceAssetsAndSafeErrors(t *testing.T) {
 	componentFS := fstest.MapFS{
-		"layouts/base.html": &fstest.MapFile{Data: []byte(`<!doctype html><html><head>{{headAssets}}</head><body><main>{{template "content" .}}</main><aside>{{area "sidebar"}}</aside>{{footerAssets}}</body></html>`)},
+		"layouts/base.html":  &fstest.MapFile{Data: []byte(`<!doctype html><html><head>{{headAssets}}</head><body><main>{{template "content" .}}</main><aside>{{area "sidebar"}}</aside>{{footerAssets}}</body></html>`)},
 		"views/article.html": &fstest.MapFile{Data: []byte(`{{define "content"}}<h1>Component: {{.Content}}</h1>{{end}}`)},
 	}
 	appOverrideFS := fstest.MapFS{

@@ -17,19 +17,19 @@ import (
 
 // PageContext wraps presentation-neutral action output with web/request context.
 type PageContext struct {
-	SiteName   string
-	RouteName  string
-	RoutePath  string
-	View       string
-	Layout     string
-	Title      string
-	RequestID  string
-	TraceID    string
-	Identity   *auth.RequestIdentity
-	Assets     *AssetSet
-	Content    any
-	Error      *ErrorEnvelope
-	AreaRender func(areaName string) (template.HTML, error)
+	SiteName     string
+	RouteName    string
+	RoutePath    string
+	View         string
+	Layout       string
+	Title        string
+	RequestID    string
+	TraceID      string
+	Identity     *auth.RequestIdentity
+	Assets       *AssetSet
+	Content      any
+	Error        *ErrorEnvelope
+	AreaRender   func(areaName string) (template.HTML, error)
 	WidgetRender func(instanceName string) (template.HTML, error)
 }
 

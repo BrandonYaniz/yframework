@@ -45,13 +45,13 @@ func Migrations() []migrations.Definition {
 
 // RuntimeSettingSpec describes one compiled, strongly typed setting registered in Go.
 type RuntimeSettingSpec struct {
-	Name         string
-	Owner        string
-	Description  string
-	Dynamic      bool
-	Sensitive    bool
-	DefaultValue any
-	TOMLOverride any
+	Name             string
+	Owner            string
+	Description      string
+	Dynamic          bool
+	Sensitive        bool
+	DefaultValue     any
+	TOMLOverride     any
 	ParseAndValidate func(rawJSON []byte) (any, error)
 }
 

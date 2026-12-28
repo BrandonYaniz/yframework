@@ -16,13 +16,13 @@ import (
 // Service coordinates durable identity, passkeys, browser sessions, opaque bearer tokens,
 // client applications, installations, and append-only security audit events against MariaDB.
 type Service struct {
-	db             *sql.DB
-	cfg            config.AuthConfig
-	publicOrigin   string
-	logger         logging.Logger
-	challenges     *ChallengeStore
-	now            func() time.Time
-	usageThrottle  time.Duration
+	db            *sql.DB
+	cfg           config.AuthConfig
+	publicOrigin  string
+	logger        logging.Logger
+	challenges    *ChallengeStore
+	now           func() time.Time
+	usageThrottle time.Duration
 }
 
 // ServiceOptions configures the auth Service.
@@ -421,19 +421,19 @@ func (s *Service) createSessionForInternalUser(ctx context.Context, userInternal
 
 	expStr := expiresAt.Format(time.RFC3339)
 	return UserIdentity{
-			UserID:          userID,
-			Status:          StatusActive,
-			AuthMethod:      AuthMethodPasskeySession,
-			AuthRevision:    authRev,
-			AuthenticatedAt: now,
-			RecentAuthAt:    now,
-			SessionID:       sessionID,
-		}, IssuedToken{
-			TokenID:     sessionID,
-			TokenPrefix: prefix,
-			RawToken:    rawToken,
-			ExpiresAt:   &expStr,
-		}, nil
+		UserID:          userID,
+		Status:          StatusActive,
+		AuthMethod:      AuthMethodPasskeySession,
+		AuthRevision:    authRev,
+		AuthenticatedAt: now,
+		RecentAuthAt:    now,
+		SessionID:       sessionID,
+	}, IssuedToken{
+		TokenID:     sessionID,
+		TokenPrefix: prefix,
+		RawToken:    rawToken,
+		ExpiresAt:   &expStr,
+	}, nil
 }
 
 // RotateSession issues a new opaque session token in the same token family and revokes
@@ -527,19 +527,19 @@ WHERE s.token_hash = ?`
 
 	expStr := expiresAt.Format(time.RFC3339)
 	return UserIdentity{
-			UserID:          userID,
-			Status:          StatusActive,
-			AuthMethod:      AuthMethodPasskeySession,
-			AuthRevision:    authRev,
-			AuthenticatedAt: now,
-			RecentAuthAt:    recentAuthAt,
-			SessionID:       newSessionID,
-		}, IssuedToken{
-			TokenID:     newSessionID,
-			TokenPrefix: prefix,
-			RawToken:    rawToken,
-			ExpiresAt:   &expStr,
-		}, nil
+		UserID:          userID,
+		Status:          StatusActive,
+		AuthMethod:      AuthMethodPasskeySession,
+		AuthRevision:    authRev,
+		AuthenticatedAt: now,
+		RecentAuthAt:    recentAuthAt,
+		SessionID:       newSessionID,
+	}, IssuedToken{
+		TokenID:     newSessionID,
+		TokenPrefix: prefix,
+		RawToken:    rawToken,
+		ExpiresAt:   &expStr,
+	}, nil
 }
 
 // AuthenticateSession validates an opaque session token, detects rotated-token replay
@@ -1002,18 +1002,18 @@ func (s *Service) RegisterInstallation(ctx context.Context, applicationID, name,
 
 	expStr := expiresAt.UTC().Format(time.RFC3339)
 	return InstallationIdentity{
-			InstallationID: installID,
-			ApplicationID:  applicationID,
-			Name:           name,
-			Status:         StatusActive,
-			AuthRevision:   1,
-			TokenID:        tokenID,
-		}, IssuedToken{
-			TokenID:     tokenID,
-			TokenPrefix: prefix,
-			RawToken:    rawToken,
-			ExpiresAt:   &expStr,
-		}, nil
+		InstallationID: installID,
+		ApplicationID:  applicationID,
+		Name:           name,
+		Status:         StatusActive,
+		AuthRevision:   1,
+		TokenID:        tokenID,
+	}, IssuedToken{
+		TokenID:     tokenID,
+		TokenPrefix: prefix,
+		RawToken:    rawToken,
+		ExpiresAt:   &expStr,
+	}, nil
 }
 
 // AuthenticateInstallationToken validates an opaque installation bearer token.

@@ -25,18 +25,18 @@ var allowedHTTPMethods = map[string]bool{
 
 // CompilerOptions provides the frozen registries used to validate MariaDB routes at startup.
 type CompilerOptions struct {
-	Actions           *action.Registry
-	Permissions       *authorization.Registry
-	RendererNames     []string
-	HasHTMLTemplate   func(name string) bool
+	Actions         *action.Registry
+	Permissions     *authorization.Registry
+	RendererNames   []string
+	HasHTMLTemplate func(name string) bool
 }
 
 // Snapshot is an immutable, pre-validated in-memory route table and trie matcher.
 type Snapshot struct {
-	root        *trieNode
-	byName      map[string]*compiledRoute
-	byID        map[string]*compiledRoute
-	ancestors   map[string][]string // routeID -> [parentID, grandparentID, ...]
+	root      *trieNode
+	byName    map[string]*compiledRoute
+	byID      map[string]*compiledRoute
+	ancestors map[string][]string // routeID -> [parentID, grandparentID, ...]
 }
 
 // Compile validates every route, hierarchy edge, path shape, handler method,

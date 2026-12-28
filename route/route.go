@@ -32,14 +32,14 @@ const (
 // blockedHeaderNames are protocol/security-sensitive headers consumed exclusively
 // by framework infrastructure, never exposed as ordinary route input mappings.
 var blockedHeaderNames = map[string]bool{
-	"authorization":       true,
-	"cookie":              true,
-	"set-cookie":          true,
-	"forwarded":           true,
-	"x-forwarded-for":     true,
-	"x-forwarded-host":    true,
-	"x-forwarded-proto":   true,
-	"x-real-ip":           true,
+	"authorization":        true,
+	"cookie":               true,
+	"set-cookie":           true,
+	"forwarded":            true,
+	"x-forwarded-for":      true,
+	"x-forwarded-host":     true,
+	"x-forwarded-proto":    true,
+	"x-real-ip":            true,
 	"x-installation-token": true,
 }
 

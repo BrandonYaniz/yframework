@@ -111,11 +111,11 @@ type Placement struct {
 
 // Snapshot holds validated, immutable widget instances and pre-indexed placements.
 type Snapshot struct {
-	registry    *Registry
-	instances   map[string]Instance
-	byArea      map[string][]Placement
-	maxDepth    int
-	maxPerReq   int
+	registry  *Registry
+	instances map[string]Instance
+	byArea    map[string][]Placement
+	maxDepth  int
+	maxPerReq int
 }
 
 // Compile validates widget instances and placements against the frozen widget Registry,
