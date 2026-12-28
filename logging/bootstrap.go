@@ -1,38 +1,75 @@
-// Package logging provides framework-wide logging utilities.
 package logging
 
 import (
-	"log"
+	"context"
+	"encoding/json"
+	"io"
 	"os"
+	"sync"
+	"time"
 )
 
-// BootstrapLogger is a minimal logger that can be used before full configuration.
-// It always outputs to stderr and is available during bootstrap phase.
-var BootstrapLogger = &bootstrapLogger{
-	logger: log.New(os.Stderr, "", 0),
+// BootstrapLogger is an independent, zero-config stderr logger that remains
+// usable before configuration loads, during fallback, and after full logger shutdown.
+type BootstrapLogger struct {
+	mu  sync.Mutex
+	out io.Writer
+	now func() time.Time
 }
 
-// bootstrapLogger implements the Logger interface for bootstrap purposes only.
-type bootstrapLogger struct {
-	logger *log.Logger
+// DefaultBootstrapLogger is the process-lifetime fallback stderr logger.
+var DefaultBootstrapLogger = NewBootstrapLogger(os.Stderr)
+
+// NewBootstrapLogger constructs a bootstrap logger writing JSON Lines to w (defaults to os.Stderr).
+func NewBootstrapLogger(w io.Writer) *BootstrapLogger {
+	if w == nil {
+		w = os.Stderr
+	}
+	return &BootstrapLogger{
+		out: w,
+		now: time.Now,
+	}
 }
 
-// Debug logs a debug message to stderr.
-func (l *bootstrapLogger) Debug(msg string, args ...interface{}) {
-	l.logger.Printf("[DEBUG] "+msg, args...)
+// Log writes a structured JSON Lines bootstrap record with automatic redaction.
+func (b *BootstrapLogger) Log(ctx context.Context, level Level, event, msg string, fields ...Field) {
+	if b == nil {
+		return
+	}
+	ts := b.now()
+	rec := map[string]any{
+		"timestamp": ts.Format(time.RFC3339Nano),
+		"level":     level.String(),
+		"log":       "bootstrap",
+		"event":     event,
+		"message":   RedactString(msg),
+	}
+	applyContextFields(ctx, rec)
+	applyFields(rec, fields)
+
+	line, err := json.Marshal(rec)
+	if err != nil {
+		line = []byte(`{"level":"error","log":"bootstrap","event":"logging.marshal_failed","message":"failed to marshal bootstrap log record"}`)
+	}
+	line = append(line, '\n')
+
+	b.mu.Lock()
+	_, _ = b.out.Write(line)
+	b.mu.Unlock()
 }
 
-// Info logs an info message to stderr.
-func (l *bootstrapLogger) Info(msg string, args ...interface{}) {
-	l.logger.Printf("[INFO] "+msg, args...)
+func (b *BootstrapLogger) Debug(ctx context.Context, event, msg string, fields ...Field) {
+	b.Log(ctx, LevelDebug, event, msg, fields...)
 }
 
-// Warn logs a warning message to stderr.
-func (l *bootstrapLogger) Warn(msg string, args ...interface{}) {
-	l.logger.Printf("[WARN] "+msg, args...)
+func (b *BootstrapLogger) Info(ctx context.Context, event, msg string, fields ...Field) {
+	b.Log(ctx, LevelInfo, event, msg, fields...)
 }
 
-// Error logs an error message to stderr.
-func (l *bootstrapLogger) Error(msg string, args ...interface{}) {
-	l.logger.Printf("[ERROR] "+msg, args...)
+func (b *BootstrapLogger) Warn(ctx context.Context, event, msg string, fields ...Field) {
+	b.Log(ctx, LevelWarn, event, msg, fields...)
+}
+
+func (b *BootstrapLogger) Error(ctx context.Context, event, msg string, fields ...Field) {
+	b.Log(ctx, LevelError, event, msg, fields...)
 }

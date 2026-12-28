@@ -1,185 +1,228 @@
-// Package validation provides framework-wide validation utilities.
+// Package validation provides deterministic structural and input validation
+// utilities backed by the canonical yFramework errors.FieldError model.
 package validation
 
 import (
-	"errors"
 	"fmt"
+	"math"
+	"net/mail"
+	"net/url"
+	"regexp"
+	"strconv"
 	"strings"
+	"time"
+	"unicode/utf8"
+
+	yerrors "github.com/BrandonYaniz/yframework/errors"
 )
 
-// ValidationError represents a validation error.
-type ValidationError struct {
-	Field   string
-	Message string
-	Code    string
+var identifierPattern = regexp.MustCompile(`^[a-z][a-z0-9._-]{0,127}$`)
+
+// Collector accumulates validation field errors in deterministic order.
+type Collector struct {
+	fields []yerrors.FieldError
 }
 
-// Error returns the error message.
-func (v *ValidationError) Error() string {
-	if v.Field != "" {
-		return fmt.Sprintf("validation error on field '%s': %s", v.Field, v.Message)
+// New creates an empty validation Collector.
+func New() *Collector {
+	return &Collector{}
+}
+
+// Add appends a field error with an explicit field name, code, and message.
+func (c *Collector) Add(field, code, message string) {
+	if code == "" {
+		code = "invalid"
 	}
-	return fmt.Sprintf("validation error: %s", v.Message)
-}
-
-// IsValidationError checks if an error is a ValidationError.
-func IsValidationError(err error) bool {
-	var ve *ValidationError
-	return errors.As(err, &ve)
-}
-
-// ValidationErrors represents a collection of validation errors.
-type ValidationErrors struct {
-	Errors []ValidationError
-}
-
-// Error returns a formatted string of all validation errors.
-func (v *ValidationErrors) Error() string {
-	if len(v.Errors) == 0 {
-		return ""
-	}
-
-	var errorMessages []string
-	for _, err := range v.Errors {
-		errorMessages = append(errorMessages, err.Error())
-	}
-
-	return fmt.Sprintf("validation failed: %s", strings.Join(errorMessages, "; "))
-}
-
-// Add adds a validation error to the collection.
-func (v *ValidationErrors) Add(field, message, code string) {
-	v.Errors = append(v.Errors, ValidationError{
+	c.fields = append(c.fields, yerrors.FieldError{
 		Field:   field,
-		Message: message,
 		Code:    code,
+		Message: message,
 	})
 }
 
-// Addf adds a formatted validation error to the collection.
-func (v *ValidationErrors) Addf(field, format string, args ...interface{}) {
-	v.Add(field, fmt.Sprintf(format, args...), "")
-}
-
-// HasErrors returns true if there are validation errors.
-func (v *ValidationErrors) HasErrors() bool {
-	return len(v.Errors) > 0
-}
-
-// Len returns the number of validation errors.
-func (v *ValidationErrors) Len() int {
-	return len(v.Errors)
-}
-
-// HasCode checks if any error in the collection matches the specified code.
-func (v *ValidationErrors) HasCode(code string) bool {
-	for _, err := range v.Errors {
-		if err.Code == code {
-			return true
-		}
+// Merge appends all field errors from another collector in order.
+func (c *Collector) Merge(other *Collector) {
+	if other == nil || len(other.fields) == 0 {
+		return
 	}
-	return false
+	c.fields = append(c.fields, other.fields...)
 }
 
-// ValidateFunc is a function that performs validation and returns validation errors.
-type ValidateFunc func() *ValidationErrors
+// HasErrors reports whether any validation errors have been recorded.
+func (c *Collector) HasErrors() bool {
+	return c != nil && len(c.fields) > 0
+}
 
-// Validate runs all validation functions and returns aggregated errors.
-func Validate(validators ...ValidateFunc) *ValidationErrors {
-	errors := &ValidationErrors{}
-
-	for _, validator := range validators {
-		if err := validator(); err != nil {
-			errors.Errors = append(errors.Errors, err.Errors...)
-		}
+// Len returns the number of recorded field errors.
+func (c *Collector) Len() int {
+	if c == nil {
+		return 0
 	}
-
-	return errors
+	return len(c.fields)
 }
 
-// Required validates that a string value is not empty.
-func Required(value, field, code string) *ValidationErrors {
-	errors := &ValidationErrors{}
+// Fields returns a defensive copy of all recorded field errors in order.
+func (c *Collector) Fields() []yerrors.FieldError {
+	if c == nil || len(c.fields) == 0 {
+		return nil
+	}
+	out := make([]yerrors.FieldError, len(c.fields))
+	copy(out, c.fields)
+	return out
+}
 
+// Err converts recorded field errors into a canonical *errors.Error, or nil if valid.
+func (c *Collector) Err() error {
+	if !c.HasErrors() {
+		return nil
+	}
+	return yerrors.New(
+		yerrors.CodeValidationFailed,
+		"validation failed",
+		yerrors.WithFields(c.Fields()...),
+	)
+}
+
+// ErrWithCode converts recorded field errors into a *errors.Error with a custom code and message.
+func (c *Collector) ErrWithCode(code yerrors.Code, message string) error {
+	if !c.HasErrors() {
+		return nil
+	}
+	return yerrors.New(code, message, yerrors.WithFields(c.Fields()...))
+}
+
+// Required ensures value is non-empty after trimming whitespace.
+func (c *Collector) Required(field, value string) {
 	if strings.TrimSpace(value) == "" {
-		errors.Add(field, "field is required", code)
+		c.Add(field, "required", "field is required")
 	}
-
-	return errors
 }
 
-// Email validates that a string value is a valid email format.
-func Email(value, field, code string) *ValidationErrors {
-	errors := &ValidationErrors{}
+// MinLen ensures the trimmed UTF-8 rune count of value is at least min.
+func (c *Collector) MinLen(field, value string, min int) {
+	if utf8.RuneCountInString(strings.TrimSpace(value)) < min {
+		c.Add(field, "min_length", fmt.Sprintf("must be at least %d characters long", min))
+	}
+}
 
-	if value != "" { // Only validate if not empty
-		// Simple email validation
-		if !strings.Contains(value, "@") || !strings.Contains(value, ".") {
-			errors.Add(field, "must be a valid email address", code)
+// MaxLen ensures the trimmed UTF-8 rune count of value is at most max.
+func (c *Collector) MaxLen(field, value string, max int) {
+	if utf8.RuneCountInString(strings.TrimSpace(value)) > max {
+		c.Add(field, "max_length", fmt.Sprintf("must be at most %d characters long", max))
+	}
+}
+
+// BetweenLen ensures the trimmed UTF-8 rune count of value is within [min, max].
+func (c *Collector) BetweenLen(field, value string, min, max int) {
+	n := utf8.RuneCountInString(strings.TrimSpace(value))
+	if n < min || n > max {
+		c.Add(field, "length_out_of_range", fmt.Sprintf("must be between %d and %d characters long", min, max))
+	}
+}
+
+// IntRange ensures value is within [min, max].
+func (c *Collector) IntRange(field string, value, min, max int) {
+	if value < min || value > max {
+		c.Add(field, "out_of_range", fmt.Sprintf("must be between %d and %d", min, max))
+	}
+}
+
+// PositiveInt ensures value > 0.
+func (c *Collector) PositiveInt(field string, value int) {
+	if value <= 0 {
+		c.Add(field, "must_be_positive", "must be greater than zero")
+	}
+}
+
+// NonNegativeInt ensures value >= 0.
+func (c *Collector) NonNegativeInt(field string, value int) {
+	if value < 0 {
+		c.Add(field, "must_be_non_negative", "must be greater than or equal to zero")
+	}
+}
+
+// PositiveDuration ensures d > 0.
+func (c *Collector) PositiveDuration(field string, d time.Duration) {
+	if d <= 0 {
+		c.Add(field, "must_be_positive", "duration must be greater than zero")
+	}
+}
+
+// NonNegativeDuration ensures d >= 0.
+func (c *Collector) NonNegativeDuration(field string, d time.Duration) {
+	if d < 0 {
+		c.Add(field, "must_be_non_negative", "duration must be greater than or equal to zero")
+	}
+}
+
+// OneOf ensures value matches one of the allowed values.
+func OneOf[T comparable](c *Collector, field string, value T, allowed ...T) {
+	for _, a := range allowed {
+		if value == a {
+			return
 		}
 	}
-
-	return errors
+	c.Add(field, "invalid_choice", "value is not an allowed option")
 }
 
-// MinLength validates that a string has minimum length.
-func MinLength(value, field, code string, min int) *ValidationErrors {
-	errors := &ValidationErrors{}
-
-	if len(strings.TrimSpace(value)) < min {
-		errors.Addf(field, "must be at least %d characters long", min)
+// Identifier validates a stable framework identifier (lowercase ASCII, digits, '.', '_', '-').
+func (c *Collector) Identifier(field, value string) {
+	if !identifierPattern.MatchString(value) {
+		c.Add(field, "invalid_identifier", "must start with a lowercase letter and contain only lowercase letters, digits, '.', '_', or '-'")
 	}
-
-	return errors
 }
 
-// MaxLength validates that a string has maximum length.
-func MaxLength(value, field, code string, max int) *ValidationErrors {
-	errors := &ValidationErrors{}
-
-	if len(strings.TrimSpace(value)) > max {
-		errors.Addf(field, "must be at most %d characters long", max)
+// Email validates a bare RFC 5322 email address (no display name, no whitespace, domain with dot).
+func (c *Collector) Email(field, value string) {
+	if value == "" {
+		return
 	}
-
-	return errors
+	if strings.TrimSpace(value) != value || strings.ContainsAny(value, " \t\r\n") {
+		c.Add(field, "invalid_email", "must be a valid email address")
+		return
+	}
+	addr, err := mail.ParseAddress(value)
+	if err != nil || addr.Address != value || addr.Name != "" {
+		c.Add(field, "invalid_email", "must be a valid email address")
+		return
+	}
+	parts := strings.Split(addr.Address, "@")
+	if len(parts) != 2 || parts[0] == "" || !strings.Contains(parts[1], ".") || strings.HasPrefix(parts[1], ".") || strings.HasSuffix(parts[1], ".") {
+		c.Add(field, "invalid_email", "must be a valid email address")
+	}
 }
 
-// BetweenLength validates that a string length is between min and max.
-func BetweenLength(value, field, code string, min, max int) *ValidationErrors {
-	errors := &ValidationErrors{}
-
-	length := len(strings.TrimSpace(value))
-	if length < min || length > max {
-		errors.Addf(field, "must be between %d and %d characters long", min, max)
+// Origin validates an explicit HTTP or HTTPS browser origin (scheme + host[:port], no path/query/fragment/userinfo).
+func (c *Collector) Origin(field, raw string) {
+	if raw == "" {
+		return
 	}
-
-	return errors
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		c.Add(field, "invalid_origin", "must be an explicit http or https origin without path, query, or fragment")
+	}
 }
 
-// Integer validates that a string value represents a valid integer.
-func Integer(value, field, code string) *ValidationErrors {
-	errors := &ValidationErrors{}
-
-	if value != "" { // Only validate if not empty
-		// Simple integer validation (could be enhanced)
-		if _, err := fmt.Sscanf(value, "%d", new(int)); err != nil {
-			errors.Add(field, "must be a valid integer", code)
-		}
+// ParseIntStrict parses a base-10 integer consuming the entire input with no trailing garbage.
+func ParseIntStrict(raw string) (int64, error) {
+	if raw == "" || strings.TrimSpace(raw) != raw {
+		return 0, yerrors.New(yerrors.CodeInvalidInput, "invalid integer value")
 	}
-
-	return errors
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		return 0, yerrors.Wrap(err, yerrors.CodeInvalidInput, "invalid integer value")
+	}
+	return v, nil
 }
 
-// Float validates that a string value represents a valid float.
-func Float(value, field, code string) *ValidationErrors {
-	errors := &ValidationErrors{}
-
-	if value != "" { // Only validate if not empty
-		// Simple float validation (could be enhanced)
-		if _, err := fmt.Sscanf(value, "%f", new(float64)); err != nil {
-			errors.Add(field, "must be a valid number", code)
-		}
+// ParseFloatStrict parses a finite floating-point number consuming the entire input.
+func ParseFloatStrict(raw string) (float64, error) {
+	if raw == "" || strings.TrimSpace(raw) != raw {
+		return 0, yerrors.New(yerrors.CodeInvalidInput, "invalid numeric value")
 	}
-
-	return errors
+	v, err := strconv.ParseFloat(raw, 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, yerrors.Wrap(err, yerrors.CodeInvalidInput, "invalid numeric value")
+	}
+	return v, nil
 }

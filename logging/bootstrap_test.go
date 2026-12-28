@@ -1,26 +1,39 @@
 package logging
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"strings"
 	"testing"
 )
 
-func TestBootstrapLoggerInterface(t *testing.T) {
-	// Verify BootstrapLogger implements the Logger interface
-	var _ Logger = BootstrapLogger
+func TestBootstrapLoggerWritesRedactedJSONLines(t *testing.T) {
+	var buf bytes.Buffer
+	bl := NewBootstrapLogger(&buf)
+	ctx := WithTraceID(WithRequestID(context.Background(), "req-1"), "trace-1")
 
-	// This test will fail at compile time if BootstrapLogger doesn't implement Logger
-	// We're just ensuring it compiles correctly
-	_ = BootstrapLogger
-}
+	bl.Error(ctx, "startup.failed", "cannot connect with password=mysecretpw",
+		String("database_password", "top-secret-db-pass"),
+		String("component", "bootstrap"),
+	)
 
-func TestBootstrapLoggerBasic(t *testing.T) {
-	// Just verify that we can call the methods without errors
-	// The actual output capture is difficult in this context
-	BootstrapLogger.Debug("test debug")
-	BootstrapLogger.Info("test info")
-	BootstrapLogger.Warn("test warn")
-	BootstrapLogger.Error("test error")
+	raw := buf.String()
+	if strings.Contains(raw, "mysecretpw") || strings.Contains(raw, "top-secret-db-pass") {
+		t.Fatalf("bootstrap logger leaked secret: %s", raw)
+	}
 
-	// If we reach here without panic, the test passes
-	t.Log("Bootstrap logger methods executed successfully")
+	var rec map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimSpace(raw)), &rec); err != nil {
+		t.Fatalf("invalid JSON line from bootstrap logger: %v (%q)", err, raw)
+	}
+	if rec["log"] != "bootstrap" || rec["level"] != "error" || rec["event"] != "startup.failed" {
+		t.Fatalf("unexpected envelope: %+v", rec)
+	}
+	if rec["database_password"] != RedactedValue {
+		t.Fatalf("expected redacted password field, got %v", rec["database_password"])
+	}
+	if rec["request_id"] != "req-1" || rec["trace_id"] != "trace-1" {
+		t.Fatalf("expected correlation IDs, got %+v", rec)
+	}
 }
